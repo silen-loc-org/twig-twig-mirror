@@ -17,7 +17,7 @@
 
 use actix_web::{HttpRequest, HttpResponse, post, web};
 use async_graphql::{
-    Context, EmptySubscription, Enum, ErrorExtensions, InputObject, InputValueError,
+    Context, EmptySubscription, Enum, ErrorExtensions, ID, InputObject, InputValueError,
     InputValueResult, Object, Result, Scalar, ScalarType, Schema, SimpleObject, Value,
 };
 
@@ -178,11 +178,14 @@ fn repo_from_node(id: &str) -> Result<(String, String)> {
     Ok((owner.to_string(), name.to_string()))
 }
 
-/// Pagination over an in-memory list. Cursors are the offset of the next row.
+/// Pagination over an in-memory list. Cursors are the offset of a row: `startCursor` is the
+/// offset of the first row of the page, `endCursor` the offset just past its last row.
 pub struct Page<T> {
     nodes: Vec<T>,
     total: i64,
     has_next: bool,
+    has_previous: bool,
+    start_cursor: Option<String>,
     end_cursor: Option<String>,
 }
 
@@ -194,10 +197,35 @@ fn paginate<T>(rows: Vec<T>, first: Option<i32>, after: Option<&str>) -> Page<T>
     let limit = first.unwrap_or(30).clamp(1, 100) as usize;
     let nodes: Vec<T> = rows.into_iter().skip(offset).take(limit).collect();
     let end = offset + nodes.len();
+    let has_rows = !nodes.is_empty();
     Page {
         has_next: (end as i64) < total,
-        end_cursor: (!nodes.is_empty()).then(|| end.to_string()),
+        has_previous: offset > 0,
+        start_cursor: has_rows.then(|| offset.to_string()),
+        end_cursor: has_rows.then(|| end.to_string()),
         total,
+        nodes,
+    }
+}
+
+/// Backward pagination for `last:` with an optional `before:` cursor: the last `last` rows
+/// that come before the cursor's offset.
+fn paginate_back<T>(rows: Vec<T>, last: Option<i32>, before: Option<&str>) -> Page<T> {
+    let total = rows.len();
+    let end = before
+        .and_then(|cursor| cursor.parse::<usize>().ok())
+        .unwrap_or(total)
+        .min(total);
+    let limit = last.unwrap_or(30).clamp(1, 100) as usize;
+    let start = end.saturating_sub(limit);
+    let nodes: Vec<T> = rows.into_iter().skip(start).take(end - start).collect();
+    let has_rows = !nodes.is_empty();
+    Page {
+        has_next: end < total,
+        has_previous: start > 0,
+        start_cursor: has_rows.then(|| start.to_string()),
+        end_cursor: has_rows.then(|| end.to_string()),
+        total: total as i64,
         nodes,
     }
 }
@@ -206,6 +234,7 @@ fn paginate<T>(rows: Vec<T>, first: Option<i32>, after: Option<&str>) -> Page<T>
 pub struct PageInfo {
     pub has_next_page: bool,
     pub has_previous_page: bool,
+    pub start_cursor: Option<String>,
     pub end_cursor: Option<String>,
 }
 
@@ -258,6 +287,8 @@ macro_rules! connection {
             nodes: Vec<$node>,
             total: i64,
             has_next: bool,
+            has_previous: bool,
+            start_cursor: Option<String>,
             end_cursor: Option<String>,
         }
 
@@ -267,6 +298,8 @@ macro_rules! connection {
                     nodes: page.nodes,
                     total: page.total,
                     has_next: page.has_next,
+                    has_previous: page.has_previous,
+                    start_cursor: page.start_cursor,
                     end_cursor: page.end_cursor,
                 }
             }
@@ -289,13 +322,26 @@ macro_rules! connection {
             async fn page_info(&self) -> PageInfo {
                 PageInfo {
                     has_next_page: self.has_next,
-                    has_previous_page: false,
+                    has_previous_page: self.has_previous,
+                    start_cursor: self.start_cursor.clone(),
                     end_cursor: self.end_cursor.clone(),
                 }
             }
 
             $($edges)*
         }
+    };
+}
+
+/// A timeline connection: `connection!` plus `filteredCount`, the number of items the
+/// `itemTypes` filter kept. Twig records no timeline items, so it is always zero.
+macro_rules! timeline_connection {
+    ($name:ident, $node:ty) => {
+        connection!(@def $name, $node,
+            async fn filtered_count(&self) -> i64 {
+                self.total
+            }
+        );
     };
 }
 
@@ -555,9 +601,8 @@ impl BotNode {
         String::new()
     }
 
-    async fn avatar_url(&self, size: Option<i32>) -> &str {
-        let _ = size;
-        ""
+    async fn avatar_url(&self) -> String {
+        String::new()
     }
 }
 
@@ -758,6 +803,10 @@ pub struct WorkflowNode;
 
 #[Object(name = "Workflow")]
 impl WorkflowNode {
+    async fn id(&self) -> String {
+        String::new()
+    }
+
     async fn name(&self) -> &str {
         ""
     }
@@ -768,6 +817,15 @@ pub struct WorkflowRunNode;
 
 #[Object(name = "WorkflowRun")]
 impl WorkflowRunNode {
+    /// The event that triggered the run. Twig runs no workflows, so none is recorded.
+    async fn event(&self) -> Option<String> {
+        None
+    }
+
+    async fn run_number(&self) -> i64 {
+        0
+    }
+
     async fn workflow(&self) -> WorkflowNode {
         WorkflowNode
     }
@@ -1367,6 +1425,21 @@ impl RepositoryNode {
             .contains(NamespacePermission::ManageRepositories)
     }
 
+    /// Twig reads no git objects through GraphQL, so no object is ever found.
+    async fn object(
+        &self,
+        oid: Option<GitObjectId>,
+        expression: Option<String>,
+    ) -> Option<GitObject> {
+        let _ = (oid, expression);
+        None
+    }
+
+    /// Twig has no issue templates, so none is listed.
+    async fn issue_templates(&self) -> Vec<IssueTemplateNode> {
+        Vec::new()
+    }
+
     async fn issue(
         &self,
         ctx: &Context<'_>,
@@ -1716,7 +1789,54 @@ impl IssueNode {
         user_by_id(gql_context(ctx)?, &self.issue.author_user_id).await
     }
 
-    async fn assignees(&self, ctx: &Context<'_>, first: Option<i32>) -> Result<UserConnection> {
+    /// Whether the caller may change this issue: its author, or anyone who may push.
+    async fn viewer_can_update(&self, ctx: &Context<'_>) -> Result<bool> {
+        viewer_may_change(gql_context(ctx)?, &self.owner, &self.issue.author_user_id).await
+    }
+
+    /// Closing and reopening follow the same rule as editing.
+    async fn viewer_can_close(&self, ctx: &Context<'_>) -> Result<bool> {
+        viewer_may_change(gql_context(ctx)?, &self.owner, &self.issue.author_user_id).await
+    }
+
+    /// Closing and reopening follow the same rule as editing.
+    async fn viewer_can_reopen(&self, ctx: &Context<'_>) -> Result<bool> {
+        viewer_may_change(gql_context(ctx)?, &self.owner, &self.issue.author_user_id).await
+    }
+
+    /// Twig records no issue events that GitHub lists here, so the timeline is empty.
+    #[allow(clippy::too_many_arguments)]
+    async fn timeline_items(
+        &self,
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+        item_types: Option<Vec<IssueTimelineItemTypeEnum>>,
+        since: Option<String>,
+        skip: Option<i32>,
+    ) -> IssueTimelineItemConnection {
+        let _ = (item_types, since, skip, last, before);
+        paginate(Vec::<IssueTimelineItems>::new(), first, after.as_deref()).into()
+    }
+
+    /// Twig links no request to an issue as closing it, so none is listed.
+    async fn closed_by_pull_requests_references(
+        &self,
+        first: Option<i32>,
+        after: Option<String>,
+        include_closed_prs: Option<bool>,
+    ) -> PullRequestConnection {
+        let _ = include_closed_prs;
+        paginate(Vec::<PullRequestNode>::new(), first, after.as_deref()).into()
+    }
+
+    async fn assignees(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<i32>,
+        after: Option<String>,
+    ) -> Result<UserConnection> {
         let g = gql_context(ctx)?;
         let mut users = Vec::new();
         for user_id in &self.issue.assignee_user_ids {
@@ -1724,18 +1844,20 @@ impl IssueNode {
                 users.push(user);
             }
         }
-        Ok(paginate(users, first, None).into())
+        Ok(paginate(users, first, after.as_deref()).into())
     }
 
-    async fn labels(&self, first: Option<i32>) -> LabelConnection {
-        paginate(Vec::<LabelNode>::new(), first, None).into()
+    async fn labels(&self, first: Option<i32>, after: Option<String>) -> LabelConnection {
+        paginate(Vec::<LabelNode>::new(), first, after.as_deref()).into()
     }
 
     async fn comments(
         &self,
         ctx: &Context<'_>,
         first: Option<i32>,
+        after: Option<String>,
         last: Option<i32>,
+        before: Option<String>,
     ) -> Result<CommentConnection> {
         let g = gql_context(ctx)?;
         let rows =
@@ -1754,9 +1876,15 @@ impl IssueNode {
                 owner: self.owner.clone(),
                 name: self.name.clone(),
                 pull_number: None,
+                issue_number: Some(self.issue.number),
             })
             .collect();
-        Ok(paginate(last_n(nodes, last), first, None).into())
+        let page = if last.is_some() || before.is_some() {
+            paginate_back(nodes, last, before.as_deref())
+        } else {
+            paginate(nodes, first, after.as_deref())
+        };
+        Ok(page.into())
     }
 
     async fn repository(&self, ctx: &Context<'_>) -> Result<RepositoryNode> {
@@ -1787,6 +1915,7 @@ impl CommentNode {
             owner: owner.to_string(),
             name: name.to_string(),
             pull_number: Some(number),
+            issue_number: None,
         }
     }
 
@@ -1795,6 +1924,7 @@ impl CommentNode {
         origin: &str,
         owner: &str,
         name: &str,
+        issue_number: i64,
         comment: crate::db::issues::comments::IssueComment,
     ) -> Self {
         Self {
@@ -1807,6 +1937,7 @@ impl CommentNode {
             owner: owner.to_string(),
             name: name.to_string(),
             pull_number: None,
+            issue_number: Some(issue_number),
         }
     }
 }
@@ -1824,6 +1955,8 @@ pub struct CommentNode {
     /// The request a conversation comment belongs to. Issue comments have none, take no
     /// reactions, and name no request.
     pull_number: Option<i64>,
+    /// The issue an issue comment belongs to. Request comments name none.
+    issue_number: Option<i64>,
 }
 
 #[Object(name = "IssueComment")]
@@ -1917,6 +2050,17 @@ impl CommentNode {
     async fn author(&self, ctx: &Context<'_>) -> Result<Option<UserNode>> {
         user_by_id(gql_context(ctx)?, &self.author_user_id).await
     }
+
+    /// The issue an issue comment belongs to. A comment on a request names none.
+    async fn issue(&self, ctx: &Context<'_>) -> Result<Option<IssueNode>> {
+        let Some(number) = self.issue_number else {
+            return Ok(None);
+        };
+        let g = gql_context(ctx)?;
+        let id = numbered_node_id("I", &self.owner, &self.name, number);
+        let (open, issue) = issue_for(g, &id).await?;
+        Ok(Some(IssueNode::new(&open, issue, g)))
+    }
 }
 
 connection!(CommentConnection, CommentNode);
@@ -1972,6 +2116,11 @@ impl RemovedFromMergeQueueEventNode {
     async fn created_at(&self) -> Option<String> {
         None
     }
+
+    /// Why the request left the queue. Twig has no merge queue, so no reason is ever set.
+    async fn reason(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(async_graphql::Union)]
@@ -1980,7 +2129,329 @@ pub enum PullRequestTimelineItems {
     RemovedFromMergeQueueEvent(RemovedFromMergeQueueEventNode),
 }
 
-connection!(PullRequestTimelineItemConnection, PullRequestTimelineItems);
+timeline_connection!(PullRequestTimelineItemConnection, PullRequestTimelineItems);
+
+/// Who performed a timeline event: a user or a bot.
+// Both fields name `ty = "String"`, which clippy reads as a duplicated attribute; each
+// `field(...)` needs its own type, so the lint does not apply.
+#[derive(async_graphql::Interface)]
+#[graphql(name = "Actor", field(name = "login", ty = "String"))]
+#[graphql(field(name = "avatar_url", ty = "String"))]
+#[allow(clippy::duplicated_attributes)]
+pub enum ActorInterface {
+    User(UserNode),
+    Bot(BotNode),
+}
+
+/// Who an issue was assigned to, as an assignment event names them.
+#[derive(async_graphql::Union)]
+#[graphql(name = "Assignee")]
+pub enum AssigneeNode {
+    User(UserNode),
+    Bot(BotNode),
+}
+
+/// The item an issue was cross-referenced from.
+#[derive(async_graphql::Union)]
+#[graphql(name = "ReferencedEventSource")]
+pub enum ReferencedEventSource {
+    Issue(IssueNode),
+    PullRequest(PullRequestNode),
+}
+
+// The issue timeline events. Twig records no issue events, so none is ever listed; these
+// types exist so that a timeline query validates the way it does on GitHub.
+
+#[derive(Clone)]
+pub struct ClosedEventNode;
+
+#[Object(name = "ClosedEvent")]
+impl ClosedEventNode {
+    async fn id(&self) -> String {
+        String::new()
+    }
+
+    async fn created_at(&self) -> Option<String> {
+        None
+    }
+
+    async fn actor(&self) -> Option<ActorInterface> {
+        None
+    }
+}
+
+#[derive(Clone)]
+pub struct ReopenedEventNode;
+
+#[Object(name = "ReopenedEvent")]
+impl ReopenedEventNode {
+    async fn id(&self) -> String {
+        String::new()
+    }
+
+    async fn created_at(&self) -> Option<String> {
+        None
+    }
+
+    async fn actor(&self) -> Option<ActorInterface> {
+        None
+    }
+}
+
+#[derive(Clone)]
+pub struct LabeledEventNode;
+
+#[Object(name = "LabeledEvent")]
+impl LabeledEventNode {
+    async fn id(&self) -> String {
+        String::new()
+    }
+
+    async fn created_at(&self) -> Option<String> {
+        None
+    }
+
+    async fn actor(&self) -> Option<ActorInterface> {
+        None
+    }
+
+    async fn label(&self) -> Option<LabelNode> {
+        None
+    }
+}
+
+#[derive(Clone)]
+pub struct UnlabeledEventNode;
+
+#[Object(name = "UnlabeledEvent")]
+impl UnlabeledEventNode {
+    async fn id(&self) -> String {
+        String::new()
+    }
+
+    async fn created_at(&self) -> Option<String> {
+        None
+    }
+
+    async fn actor(&self) -> Option<ActorInterface> {
+        None
+    }
+
+    async fn label(&self) -> Option<LabelNode> {
+        None
+    }
+}
+
+#[derive(Clone)]
+pub struct AssignedEventNode;
+
+#[Object(name = "AssignedEvent")]
+impl AssignedEventNode {
+    async fn id(&self) -> String {
+        String::new()
+    }
+
+    async fn created_at(&self) -> Option<String> {
+        None
+    }
+
+    async fn actor(&self) -> Option<ActorInterface> {
+        None
+    }
+
+    async fn assignee(&self) -> Option<AssigneeNode> {
+        None
+    }
+}
+
+#[derive(Clone)]
+pub struct UnassignedEventNode;
+
+#[Object(name = "UnassignedEvent")]
+impl UnassignedEventNode {
+    async fn id(&self) -> String {
+        String::new()
+    }
+
+    async fn created_at(&self) -> Option<String> {
+        None
+    }
+
+    async fn actor(&self) -> Option<ActorInterface> {
+        None
+    }
+
+    async fn assignee(&self) -> Option<AssigneeNode> {
+        None
+    }
+}
+
+#[derive(Clone)]
+pub struct RenamedTitleEventNode;
+
+#[Object(name = "RenamedTitleEvent")]
+impl RenamedTitleEventNode {
+    async fn id(&self) -> String {
+        String::new()
+    }
+
+    async fn created_at(&self) -> Option<String> {
+        None
+    }
+
+    async fn actor(&self) -> Option<ActorInterface> {
+        None
+    }
+
+    async fn current_title(&self) -> String {
+        String::new()
+    }
+}
+
+#[derive(Clone)]
+pub struct CrossReferencedEventNode;
+
+#[Object(name = "CrossReferencedEvent")]
+impl CrossReferencedEventNode {
+    async fn id(&self) -> String {
+        String::new()
+    }
+
+    async fn created_at(&self) -> Option<String> {
+        None
+    }
+
+    async fn actor(&self) -> Option<ActorInterface> {
+        None
+    }
+
+    async fn source(&self) -> Option<ReferencedEventSource> {
+        None
+    }
+}
+
+#[derive(async_graphql::Union)]
+#[graphql(name = "IssueTimelineItems")]
+pub enum IssueTimelineItems {
+    Closed(ClosedEventNode),
+    Reopened(ReopenedEventNode),
+    Labeled(LabeledEventNode),
+    Unlabeled(UnlabeledEventNode),
+    Assigned(AssignedEventNode),
+    Unassigned(UnassignedEventNode),
+    RenamedTitle(RenamedTitleEventNode),
+    CrossReferenced(CrossReferencedEventNode),
+}
+
+timeline_connection!(IssueTimelineItemConnection, IssueTimelineItems);
+
+/// The kinds of issue timeline event a listing may keep, as GitHub names them.
+#[derive(Clone, Copy, PartialEq, Eq, Enum)]
+#[graphql(name = "IssueTimelineItemsItemType")]
+pub enum IssueTimelineItemTypeEnum {
+    #[graphql(name = "CLOSED_EVENT")]
+    Closed,
+    #[graphql(name = "REOPENED_EVENT")]
+    Reopened,
+    #[graphql(name = "LABELED_EVENT")]
+    Labeled,
+    #[graphql(name = "UNLABELED_EVENT")]
+    Unlabeled,
+    #[graphql(name = "ASSIGNED_EVENT")]
+    Assigned,
+    #[graphql(name = "UNASSIGNED_EVENT")]
+    Unassigned,
+    #[graphql(name = "RENAMED_TITLE_EVENT")]
+    RenamedTitle,
+    #[graphql(name = "CROSS_REFERENCED_EVENT")]
+    CrossReferenced,
+}
+
+/// A git object a repository holds. Twig reads no git objects through GraphQL, so
+/// `Repository.object` finds none; these types exist so that a read of one validates.
+#[derive(async_graphql::Union)]
+#[graphql(name = "GitObject")]
+// The blob and tree are empty, the commit is not; boxing the commit would not change what is
+// served, so the size gap is accepted.
+#[allow(clippy::large_enum_variant)]
+pub enum GitObject {
+    Blob(BlobNode),
+    Tree(TreeNode),
+    Commit(CommitNode),
+}
+
+#[derive(Clone)]
+pub struct BlobNode;
+
+#[Object(name = "Blob")]
+impl BlobNode {
+    async fn text(&self) -> Option<String> {
+        None
+    }
+
+    async fn is_truncated(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone)]
+pub struct TreeNode;
+
+#[Object(name = "Tree")]
+impl TreeNode {
+    async fn entries(&self) -> Vec<TreeEntryNode> {
+        Vec::new()
+    }
+}
+
+#[derive(Clone)]
+pub struct TreeEntryNode;
+
+#[Object(name = "TreeEntry")]
+impl TreeEntryNode {
+    async fn name(&self) -> String {
+        String::new()
+    }
+
+    async fn object(&self) -> Option<GitObject> {
+        None
+    }
+}
+
+/// An issue template in `.github/ISSUE_TEMPLATE`. Twig has no issue templates.
+#[derive(Clone)]
+pub struct IssueTemplateNode;
+
+#[Object(name = "IssueTemplate")]
+impl IssueTemplateNode {
+    async fn filename(&self) -> String {
+        String::new()
+    }
+
+    async fn name(&self) -> String {
+        String::new()
+    }
+
+    async fn about(&self) -> Option<String> {
+        None
+    }
+
+    async fn title(&self) -> Option<String> {
+        None
+    }
+
+    async fn body(&self) -> String {
+        String::new()
+    }
+
+    async fn assignees(&self, first: Option<i32>) -> UserConnection {
+        paginate(Vec::<UserNode>::new(), first, None).into()
+    }
+
+    async fn labels(&self, first: Option<i32>) -> LabelConnection {
+        paginate(Vec::<LabelNode>::new(), first, None).into()
+    }
+}
 
 /// The kinds of timeline event a listing may keep, as GitHub names them.
 #[derive(Clone, Copy, PartialEq, Eq, Enum)]
@@ -2375,6 +2846,7 @@ impl PullRequestNode {
             .map(|row| CommentNode {
                 row_id: row.id,
                 pull_number: Some(self.pull.number),
+                issue_number: None,
                 body: row.body,
                 author_user_id: row.author_user_id,
                 created_at: row.created_at,
@@ -2486,13 +2958,19 @@ impl PullRequestNode {
     }
 
     /// Twig records no timeline events that GitHub lists here, so the timeline is empty.
+    /// The paging and filter arguments GitHub takes are accepted and have nothing to apply to.
+    #[allow(clippy::too_many_arguments)]
     async fn timeline_items(
         &self,
         first: Option<i32>,
         after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
         item_types: Option<Vec<PullRequestTimelineItemTypeEnum>>,
+        since: Option<String>,
+        skip: Option<i32>,
     ) -> PullRequestTimelineItemConnection {
-        let _ = item_types;
+        let _ = (item_types, since, skip, last, before);
         paginate(
             Vec::<PullRequestTimelineItems>::new(),
             first,
@@ -2936,12 +3414,12 @@ pub struct Query;
 impl Query {
     /// Looks up anything with a global ID: a repository, request, issue, commit, or
     /// review thread. An ID that names nothing returns `null`.
-    async fn node(&self, ctx: &Context<'_>, id: String) -> Result<Option<Node>> {
+    async fn node(&self, ctx: &Context<'_>, id: ID) -> Result<Option<Node>> {
         lookup_node(gql_context(ctx)?, &id).await
     }
 
     /// Looks up several global IDs, in the order given.
-    async fn nodes(&self, ctx: &Context<'_>, ids: Vec<String>) -> Result<Vec<Option<Node>>> {
+    async fn nodes(&self, ctx: &Context<'_>, ids: Vec<ID>) -> Result<Vec<Option<Node>>> {
         let g = gql_context(ctx)?;
         let mut found = Vec::with_capacity(ids.len());
         for id in &ids {
@@ -3096,7 +3574,7 @@ pub struct Mutation;
 
 #[derive(InputObject)]
 pub struct CreateIssueInput {
-    pub repository_id: String,
+    pub repository_id: ID,
     pub title: String,
     pub body: Option<String>,
 }
@@ -3109,24 +3587,24 @@ pub struct CreateIssuePayload {
 
 #[derive(InputObject)]
 pub struct UpdateIssueInput {
-    pub id: String,
+    pub id: ID,
     pub title: Option<String>,
     pub body: Option<String>,
-    pub assignee_ids: Option<Vec<String>>,
-    pub label_ids: Option<Vec<String>>,
+    pub assignee_ids: Option<Vec<ID>>,
+    pub label_ids: Option<Vec<ID>>,
     pub client_mutation_id: Option<String>,
 }
 
 #[derive(InputObject)]
 pub struct CloseIssueInput {
-    pub issue_id: String,
+    pub issue_id: ID,
     pub state_reason: Option<String>,
     pub client_mutation_id: Option<String>,
 }
 
 #[derive(InputObject)]
 pub struct ReopenIssueInput {
-    pub issue_id: String,
+    pub issue_id: ID,
     pub client_mutation_id: Option<String>,
 }
 
@@ -3138,7 +3616,7 @@ pub struct IssuePayload {
 
 #[derive(InputObject)]
 pub struct AddCommentInput {
-    pub subject_id: String,
+    pub subject_id: ID,
     pub body: String,
 }
 
@@ -3155,7 +3633,7 @@ pub struct AddCommentPayload {
 
 #[derive(InputObject)]
 pub struct CreatePullRequestInput {
-    pub repository_id: String,
+    pub repository_id: ID,
     pub base_ref_name: String,
     pub head_ref_name: String,
     pub title: String,
@@ -3163,7 +3641,7 @@ pub struct CreatePullRequestInput {
     pub draft: Option<bool>,
     pub maintainer_can_modify: Option<bool>,
     pub client_mutation_id: Option<String>,
-    pub head_repository_id: Option<String>,
+    pub head_repository_id: Option<ID>,
 }
 
 #[derive(SimpleObject)]
@@ -3174,7 +3652,7 @@ pub struct PullRequestPayload {
 
 #[derive(InputObject)]
 pub struct PullRequestIdInput {
-    pub pull_request_id: String,
+    pub pull_request_id: ID,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Enum)]
@@ -3190,7 +3668,7 @@ pub enum PullRequestReviewEventEnum {
 
 #[derive(InputObject)]
 pub struct AddPullRequestReviewInput {
-    pub pull_request_id: String,
+    pub pull_request_id: ID,
     pub event: Option<PullRequestReviewEventEnum>,
     pub body: Option<String>,
     pub commit_oid: Option<String>,
@@ -3205,11 +3683,21 @@ pub struct AddPullRequestReviewPayload {
 
 #[derive(InputObject)]
 pub struct MergePullRequestInput {
-    pub pull_request_id: String,
+    pub pull_request_id: ID,
     pub merge_method: Option<PullRequestMergeMethodEnum>,
     pub commit_headline: Option<String>,
     pub commit_body: Option<String>,
     pub expected_head_oid: Option<String>,
+}
+
+/// Whether the caller may change an issue or request: its author, or anyone who may push.
+async fn viewer_may_change(g: &GqlContext, owner: &str, author_user_id: &str) -> Result<bool> {
+    if g.principal.user.id == author_user_id {
+        return Ok(true);
+    }
+    Ok(permission(g, owner, NamespacePermission::PushChanges)
+        .await
+        .is_ok())
 }
 
 async fn issue_for(g: &GqlContext, id: &str) -> Result<(OpenRepo, Issue)> {
@@ -3410,6 +3898,7 @@ impl Mutation {
                     node: CommentNode {
                         row_id: comment.id,
                         pull_number: Some(pull.number),
+                        issue_number: None,
                         body: comment.body,
                         author_user_id: comment.author_user_id,
                         created_at: comment.created_at,
@@ -3437,6 +3926,7 @@ impl Mutation {
                 node: CommentNode {
                     row_id: comment.row_id,
                     pull_number: None,
+                    issue_number: Some(issue.number),
                     body: comment.body,
                     author_user_id: comment.author_user_id,
                     created_at: comment.created_at,

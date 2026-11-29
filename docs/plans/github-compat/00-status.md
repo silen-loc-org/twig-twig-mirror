@@ -18,7 +18,11 @@ Decisions from the user:
   - `gh pr create | list | view | diff | status | comment | review | merge`
   - `gh api` for the REST pull request routes
 
+- [x] Client compatibility for requests and issues: every operation in the GitHub provider's GraphQL documents validates against `/api/graphql`'s schema. That covers `ID`-typed inputs and node arguments, `timelineItems(last:)` and merge-queue `reason`, issue viewer rights, `comments(before:)` with `pageInfo.startCursor` and `hasPreviousPage`, `IssueComment.issue`, `node` lookup of `IC_` IDs, and `Issue` as `Reactable`. Test: `client_reads_and_writes_the_request_and_issue_fields_it_selects`.
+
 ## Not done or open
+
+- Issue timelines, closing-request references, and issue templates (`Repository.object`, `issueTemplates`) are empty: Twig records none of them. They exist in the schema so that clients validate.
 
 - [x] `gh auth login --with-token` works. It needs a hostname with no port (`gh` refuses ports in `--hostname`); `GH_HOST` with a port is not a login target. Verified with `gh` 2.105 against a LAN address through an HTTPS CONNECT proxy: the login stores the token, and `gh api user`, `gh repo view`, `gh pr list|view|create`, and `gh issue list|create` then use it.
 

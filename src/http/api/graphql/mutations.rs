@@ -2,7 +2,7 @@
 //! draft state, and comment edits. Each delegates to the same domain rules the web UI and
 //! REST API use. Operations Twig cannot perform fail with an `UNSUPPORTED` error.
 
-use async_graphql::{Enum, InputObject, Result, SimpleObject};
+use async_graphql::{Enum, ID, InputObject, Result, SimpleObject};
 
 use super::review::{ReviewCommentNode, ReviewThreadNode};
 use super::{
@@ -28,7 +28,7 @@ pub struct ReactionNode {
 #[derive(InputObject)]
 #[graphql(name = "AddReactionInput")]
 pub struct AddReactionInput {
-    pub subject_id: String,
+    pub subject_id: ID,
     pub content: ReactionContentEnum,
     pub client_mutation_id: Option<String>,
 }
@@ -36,7 +36,7 @@ pub struct AddReactionInput {
 #[derive(InputObject)]
 #[graphql(name = "RemoveReactionInput")]
 pub struct RemoveReactionInput {
-    pub subject_id: String,
+    pub subject_id: ID,
     pub content: ReactionContentEnum,
     pub client_mutation_id: Option<String>,
 }
@@ -58,14 +58,14 @@ pub struct RemoveReactionPayload {
 #[derive(InputObject)]
 #[graphql(name = "MarkPullRequestReadyForReviewInput")]
 pub struct ReadyForReviewInput {
-    pub pull_request_id: String,
+    pub pull_request_id: ID,
     pub client_mutation_id: Option<String>,
 }
 
 #[derive(InputObject)]
 #[graphql(name = "ConvertPullRequestToDraftInput")]
 pub struct ConvertToDraftInput {
-    pub pull_request_id: String,
+    pub pull_request_id: ID,
     pub client_mutation_id: Option<String>,
 }
 
@@ -86,7 +86,7 @@ pub struct ConvertToDraftPayload {
 #[derive(InputObject)]
 #[graphql(name = "UpdatePullRequestInput")]
 pub struct UpdatePullRequestInput {
-    pub pull_request_id: String,
+    pub pull_request_id: ID,
     pub title: Option<String>,
     pub body: Option<String>,
     pub maintainer_can_modify: Option<bool>,
@@ -104,7 +104,7 @@ pub struct UpdatePullRequestPayload {
 #[derive(InputObject)]
 #[graphql(name = "UpdatePullRequestReviewCommentInput")]
 pub struct UpdateReviewCommentInput {
-    pub pull_request_review_comment_id: String,
+    pub pull_request_review_comment_id: ID,
     pub body: String,
     pub client_mutation_id: Option<String>,
 }
@@ -119,7 +119,7 @@ pub struct UpdateReviewCommentPayload {
 #[derive(InputObject)]
 #[graphql(name = "UpdateIssueCommentInput")]
 pub struct UpdateIssueCommentInput {
-    pub id: String,
+    pub id: ID,
     pub body: String,
     pub client_mutation_id: Option<String>,
 }
@@ -395,7 +395,11 @@ pub async fn update_issue_comment(g: &GqlContext, id: &str, body: &str) -> Resul
                     .await
                     .map_err(mutation_error)?;
             Ok(CommentNode::for_issue_comment(
-                &g.origin, &owner, &name, edited,
+                &g.origin,
+                &owner,
+                &name,
+                issue.number,
+                edited,
             ))
         }
         None => Err(not_found()),
@@ -406,7 +410,7 @@ pub async fn update_issue_comment(g: &GqlContext, id: &str, body: &str) -> Resul
 #[derive(InputObject)]
 #[graphql(name = "EnablePullRequestAutoMergeInput")]
 pub struct EnableAutoMergeInput {
-    pub pull_request_id: String,
+    pub pull_request_id: ID,
     pub merge_method: Option<super::PullRequestMergeMethodEnum>,
     pub commit_headline: Option<String>,
     pub commit_body: Option<String>,
@@ -418,7 +422,7 @@ pub struct EnableAutoMergeInput {
 #[derive(InputObject)]
 #[graphql(name = "DisablePullRequestAutoMergeInput")]
 pub struct DisableAutoMergeInput {
-    pub pull_request_id: String,
+    pub pull_request_id: ID,
     pub client_mutation_id: Option<String>,
 }
 
@@ -432,7 +436,7 @@ pub struct AutoMergePayload {
 #[derive(InputObject)]
 #[graphql(name = "UpdatePullRequestBranchInput")]
 pub struct UpdateBranchInput {
-    pub pull_request_id: String,
+    pub pull_request_id: ID,
     pub expected_head_oid: Option<super::GitObjectId>,
     pub update_method: Option<BranchUpdateMethodEnum>,
     pub client_mutation_id: Option<String>,
@@ -448,7 +452,7 @@ pub struct UpdateBranchPayload {
 #[derive(InputObject)]
 #[graphql(name = "RevertPullRequestInput")]
 pub struct RevertPullRequestInput {
-    pub pull_request_id: String,
+    pub pull_request_id: ID,
     pub client_mutation_id: Option<String>,
 }
 
@@ -484,7 +488,7 @@ pub struct UpdateRefsPayload {
 #[derive(InputObject)]
 #[graphql(name = "AddPullRequestReviewThreadReplyInput")]
 pub struct ThreadReplyInput {
-    pub pull_request_review_thread_id: String,
+    pub pull_request_review_thread_id: ID,
     pub body: String,
     pub client_mutation_id: Option<String>,
 }
@@ -499,14 +503,14 @@ pub struct ThreadReplyPayload {
 #[derive(InputObject)]
 #[graphql(name = "ResolveReviewThreadInput")]
 pub struct ResolveThreadInput {
-    pub thread_id: String,
+    pub thread_id: ID,
     pub client_mutation_id: Option<String>,
 }
 
 #[derive(InputObject)]
 #[graphql(name = "UnresolveReviewThreadInput")]
 pub struct UnresolveThreadInput {
-    pub thread_id: String,
+    pub thread_id: ID,
     pub client_mutation_id: Option<String>,
 }
 
@@ -520,7 +524,7 @@ pub struct ResolveThreadPayload {
 #[derive(InputObject)]
 #[graphql(name = "MarkFileAsViewedInput")]
 pub struct MarkFileViewedInput {
-    pub pull_request_id: String,
+    pub pull_request_id: ID,
     pub path: String,
     pub client_mutation_id: Option<String>,
 }
@@ -528,7 +532,7 @@ pub struct MarkFileViewedInput {
 #[derive(InputObject)]
 #[graphql(name = "UnmarkFileAsViewedInput")]
 pub struct UnmarkFileViewedInput {
-    pub pull_request_id: String,
+    pub pull_request_id: ID,
     pub path: String,
     pub client_mutation_id: Option<String>,
 }
