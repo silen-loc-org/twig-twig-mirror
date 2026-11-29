@@ -21,7 +21,7 @@ mod view;
 
 pub use actions::{
     assignees_handler, comment_handler, delete_comment_handler, edit_comment_handler, edit_handler,
-    state_handler,
+    progress_handler, state_handler,
 };
 pub use list::issues_tab_handler;
 pub use new::{create_issue_handler, new_issue_page_handler};

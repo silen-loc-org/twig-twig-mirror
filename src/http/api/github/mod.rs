@@ -422,6 +422,7 @@ pub async fn list_issues(
     let (page, per_page) = paging(query.page, query.per_page);
     let filter = IssueFilter {
         state,
+        progress: None,
         query: None,
         author_user_id,
         assignee_user_id,
@@ -597,6 +598,7 @@ pub async fn edit_issue(
         title: body.title.clone(),
         body: body.body.clone(),
         state,
+        progress: None,
         assignees: body.assignees.clone(),
     };
     match issues::change(db, &scope, &issue, &actor, &repo.permissions, change).await {

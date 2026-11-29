@@ -3534,6 +3534,66 @@ body.twig-workspace-shell {
     }
 }
 
+/* The board on /issues: one column per progress, then Closed. Narrow screens stack the
+   columns; wider ones show them side by side. */
+.twig-board {
+    display: grid;
+    gap: var(--twig-space-4);
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+}
+
+@media (min-width: 48rem) {
+    .twig-board {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+}
+
+.twig-board-column {
+    display: flex;
+    flex-direction: column;
+    gap: var(--twig-space-3);
+    min-inline-size: 0;
+    padding: var(--twig-space-3);
+    border: 1px solid var(--twig-rule);
+}
+
+.twig-board-column > .twig-hint {
+    margin: 0;
+}
+
+.twig-board-head .twig-label {
+    margin: 0;
+}
+
+.twig-board-count {
+    color: var(--twig-ink-secondary);
+    font-weight: 400;
+}
+
+.twig-board-cards {
+    display: flex;
+    flex-direction: column;
+    gap: var(--twig-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.twig-board-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--twig-space-1);
+    min-inline-size: 0;
+    padding: var(--twig-space-3);
+    border: 1px solid var(--twig-rule);
+    overflow-wrap: anywhere;
+}
+
+.twig-board-card-title {
+    font-weight: 600;
+}
+
 /* Markdown fields. The source box is the form value; Rich text mode edits it through
    Quill. The editor's own classes set a display, so hidden parts are forced off here. */
 .twig-md-composer {

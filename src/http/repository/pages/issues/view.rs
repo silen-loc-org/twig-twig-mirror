@@ -8,7 +8,7 @@ use maud::{Markup, PreEscaped, html};
 use crate::{
     auth::{NamespacePermission, PermissionSet, TwigContext, User},
     config,
-    db::issues::{Issue, IssueState, comments::IssueComment},
+    db::issues::{Issue, IssueProgress, IssueState, comments::IssueComment},
     http::repository::pages::{
         context::{RepoContext, open_repo},
         tabs::render_tab_response,
@@ -197,6 +197,20 @@ async fn render(
                 }
                 aside class="twig-issue-side" aria-label="Issue details" {
                     (assignees_panel(namespace, repo, number, &assignees, &owner_choices, can_push))
+                    @if can_change_state && !closed {
+                        section class="twig-issue-panel" aria-labelledby="issue-progress-heading" {
+                            h3 class="twig-label" id="issue-progress-heading" { "Progress" }
+                            form method="post" action=(format!("/{namespace}/{repo}/issues/{number}/progress")) {
+                                label class="twig-sr" for="issue-progress" { "Progress" }
+                                select id="issue-progress" class="twig-input" name="progress" {
+                                    @for progress in [IssueProgress::Todo, IssueProgress::InProgress, IssueProgress::InReview] {
+                                        option value=(progress.as_str()) selected[issue.progress == progress] { (progress.label()) }
+                                    }
+                                }
+                                button type="submit" class="twig-btn twig-btn--block" { "Set progress" }
+                            }
+                        }
+                    }
                     @if can_change_state {
                         section class="twig-issue-panel" aria-labelledby="issue-actions-heading" {
                             h3 class="twig-label" id="issue-actions-heading" { "Actions" }

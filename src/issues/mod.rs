@@ -10,7 +10,10 @@ use crate::{
     },
     db::{
         Database,
-        issues::{Issue, IssueEdit, IssueFilter, IssueState, NewIssue, comments::IssueComment},
+        issues::{
+            Issue, IssueEdit, IssueFilter, IssueProgress, IssueState, NewIssue,
+            comments::IssueComment,
+        },
     },
     git::{
         bare::{RepoHandle, get_repos_with_info},
@@ -129,12 +132,14 @@ pub struct IssueChange {
     pub title: Option<String>,
     pub body: Option<String>,
     pub state: Option<IssueState>,
+    /// Where an open issue stands on the board. Refused on an issue that ends up closed.
+    pub progress: Option<IssueProgress>,
     /// Usernames of namespace members. The list replaces the current assignees.
     pub assignees: Option<Vec<String>>,
 }
 
-/// Changes an issue. The author and anyone who can push may change its title, body, or
-/// state. Only people who can push may change assignees.
+/// Changes an issue. The author and anyone who can push may change its title, body,
+/// state, or progress. Only people who can push may change assignees.
 pub async fn change(
     db: &Database,
     scope: &RepoRef<'_>,
@@ -145,13 +150,23 @@ pub async fn change(
 ) -> Result<Issue, IssueError> {
     let is_author = issue.author_user_id == actor.user_id;
     let may_push = perms.contains(NamespacePermission::PushChanges);
-    let edits_text_or_state =
-        change.title.is_some() || change.body.is_some() || change.state.is_some();
+    let edits_text_or_state = change.title.is_some()
+        || change.body.is_some()
+        || change.state.is_some()
+        || change.progress.is_some();
     if edits_text_or_state && !is_author && !may_push {
         return Err(IssueError::Forbidden);
     }
     if change.assignees.is_some() && !may_push {
         return Err(IssueError::Forbidden);
+    }
+    if change.progress.is_some() {
+        let ends_closed = change.state.unwrap_or(issue.state) == IssueState::Closed;
+        if ends_closed {
+            return Err(IssueError::Invalid(
+                "Reopen the issue to change its progress".to_string(),
+            ));
+        }
     }
     let title = match &change.title {
         Some(title) => Some(non_empty(title, "Title is required")?.to_string()),
@@ -168,6 +183,7 @@ pub async fn change(
             title,
             body: change.body,
             state: change.state,
+            progress: change.progress,
         },
         &now,
     )

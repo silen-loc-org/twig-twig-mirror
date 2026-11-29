@@ -17,11 +17,22 @@ that is not a change yet. Issues are available in the web UI on the repository's
    dropdown, and remove assignees. The dropdown lists owners who are not assigned yet.
 5. The list filters by **Open**, **Closed**, or **All**. The search box matches the
    title and the description. The author and assignee boxes take a username.
+6. An open issue has a progress: **Todo**, **In progress**, or **In review**. The
+   author, and anyone who can push, sets it from the **Progress** panel on the issue
+   page. Closing an issue leaves its progress as it was, and reopening it starts
+   again at **Todo**. Progress is only shown on the board; the GitHub-compatible API
+   reports only `open` or `closed`.
 
 The **Issues** link in the masthead opens `/issues`, the list of issues across
 every repository you can read. It takes the same filters as a repository's tab.
 Each row names its repository. Repositories you cannot read do not appear, not
 even in the counts.
+
+Switch **List** to **Board** to see the same issues as a board. The board has four
+columns, left to right: **Todo**, **In progress**, **In review**, and **Closed**.
+Each card names its repository and number. The board takes the search and author
+and assignee filters, but not the Open, Closed, and All tabs, because it shows every
+state at once. A column shows its newest 50 issues and the total it holds.
 
 Signed-in viewers can open an issue from that list with **New issue**. It lists
 the repositories you may open an issue in: the namespaces you belong to, where
@@ -56,6 +67,7 @@ of returning a wrong result. For example, creating an issue with a label answers
 | Open an issue, comment | Anyone with `view_namespace` |
 | Edit the title or description, close, or reopen | The author, or anyone with `push_changes` |
 | Assign or unassign members | Anyone with `push_changes` |
+| Set progress on an open issue | The author, or anyone with `push_changes` |
 | Edit or delete a comment | Its author only |
 
 Assignees must be members of the namespace. Naming anyone else is refused with

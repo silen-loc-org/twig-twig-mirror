@@ -3857,6 +3857,7 @@ impl Mutation {
                 title: input.title.clone(),
                 body: input.body.clone(),
                 state: None,
+                progress: None,
                 assignees,
             },
         )

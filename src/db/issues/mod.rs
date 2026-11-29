@@ -38,6 +38,44 @@ impl IssueState {
     }
 }
 
+/// Where an open issue stands on the board. It means nothing once the issue is closed:
+/// a closed issue sits in the Closed column whatever its progress was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IssueProgress {
+    #[default]
+    Todo,
+    InProgress,
+    InReview,
+}
+
+impl IssueProgress {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Todo => "todo",
+            Self::InProgress => "in_progress",
+            Self::InReview => "in_review",
+        }
+    }
+
+    /// The column heading and select label for this progress.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Todo => "Todo",
+            Self::InProgress => "In progress",
+            Self::InReview => "In review",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "todo" => Some(Self::Todo),
+            "in_progress" => Some(Self::InProgress),
+            "in_review" => Some(Self::InReview),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {
     pub id: String,
@@ -46,6 +84,7 @@ pub struct Issue {
     pub title: String,
     pub body: String,
     pub state: IssueState,
+    pub progress: IssueProgress,
     pub author_user_id: String,
     pub assignee_user_ids: Vec<String>,
     pub created_at: String,
@@ -64,6 +103,9 @@ pub struct NewIssue<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct IssueFilter {
     pub state: Option<IssueState>,
+    /// Only issues at this progress. Closed issues keep their last progress, so a
+    /// board column for open issues sets `state` as well.
+    pub progress: Option<IssueProgress>,
     /// Case-insensitive substring of the title or the body.
     pub query: Option<String>,
     pub author_user_id: Option<String>,
@@ -77,19 +119,21 @@ pub struct IssueEdit {
     pub title: Option<String>,
     pub body: Option<String>,
     pub state: Option<IssueState>,
+    pub progress: Option<IssueProgress>,
 }
 
 const COLUMNS: &str = "id, repo_id, number, title, body, state, author_user_id, created_at,
-    updated_at, closed_at";
+    updated_at, closed_at, progress";
 
-/// The filters every issue query shares. `?2`..`?5` are the state, text, author, and
-/// assignee filters, in that order; a NULL parameter filters nothing.
+/// The filters every issue query shares. `?2`..`?6` are the state, text, author,
+/// assignee, and progress filters, in that order; a NULL parameter filters nothing.
 const MATCHES: &str = "(?2 IS NULL OR state = ?2)
    AND (?3 IS NULL OR lower(title) LIKE ?3 ESCAPE '\\' OR lower(body) LIKE ?3 ESCAPE '\\')
    AND (?4 IS NULL OR author_user_id = ?4)
    AND (?5 IS NULL OR EXISTS (
         SELECT 1 FROM issue_assignees a
-        WHERE a.issue_id = issues.id AND a.user_id = ?5))";
+        WHERE a.issue_id = issues.id AND a.user_id = ?5))
+   AND (?6 IS NULL OR progress = ?6)";
 
 /// The repository IDs as a JSON array, for `json_each`. IDs are UUIDs, so the encoding
 /// is exact.
@@ -141,6 +185,9 @@ fn from_row(row: &Row) -> Result<Issue, String> {
     let state_text = text(5)?;
     let state = IssueState::parse(&state_text)
         .ok_or_else(|| format!("Unknown issue state in database: {state_text}"))?;
+    let progress_text = text(10)?;
+    let progress = IssueProgress::parse(&progress_text)
+        .ok_or_else(|| format!("Unknown issue progress in database: {progress_text}"))?;
     Ok(Issue {
         id: text(0)?,
         repo_id: text(1)?,
@@ -148,6 +195,7 @@ fn from_row(row: &Row) -> Result<Issue, String> {
         title: text(3)?,
         body: text(4)?,
         state,
+        progress,
         author_user_id: text(6)?,
         assignee_user_ids: Vec::new(),
         created_at: text(7)?,
@@ -259,6 +307,7 @@ async fn insert_in_transaction(conn: &Connection, new: &NewIssue<'_>) -> Result<
         title: new.title.to_string(),
         body: new.body.to_string(),
         state: IssueState::Open,
+        progress: IssueProgress::Todo,
         author_user_id: new.author_user_id.to_string(),
         assignee_user_ids: new.assignee_user_ids.to_vec(),
         created_at: now.clone(),
@@ -323,6 +372,7 @@ impl Database {
     ) -> Result<(Vec<Issue>, bool), String> {
         let conn = self.conn().await?;
         let state = filter.state.map(IssueState::as_str);
+        let progress = filter.progress.map(IssueProgress::as_str);
         let pattern = filter.query.as_deref().map(like_pattern);
         let fetch = i64::from(filter.limit) + 1;
         let mut rows = collect(
@@ -331,7 +381,7 @@ impl Database {
                 "SELECT {COLUMNS} FROM issues
                  WHERE repo_id = ?1 AND {MATCHES}
                  ORDER BY number DESC
-                 LIMIT ?6 OFFSET ?7"
+                 LIMIT ?7 OFFSET ?8"
             ),
             sqlite::params![
                 repo_id,
@@ -339,6 +389,7 @@ impl Database {
                 pattern.as_deref(),
                 filter.author_user_id.as_deref(),
                 filter.assignee_user_id.as_deref(),
+                progress,
                 fetch,
                 i64::from(filter.offset)
             ],
@@ -353,6 +404,7 @@ impl Database {
     pub async fn count_issues(&self, repo_id: &str, filter: &IssueFilter) -> Result<u64, String> {
         let conn = self.conn().await?;
         let state = filter.state.map(IssueState::as_str);
+        let progress = filter.progress.map(IssueProgress::as_str);
         let pattern = filter.query.as_deref().map(like_pattern);
         let mut rows = conn
             .query(
@@ -362,7 +414,8 @@ impl Database {
                     state,
                     pattern.as_deref(),
                     filter.author_user_id.as_deref(),
-                    filter.assignee_user_id.as_deref()
+                    filter.assignee_user_id.as_deref(),
+                    progress
                 ],
             )
             .await
@@ -404,6 +457,7 @@ impl Database {
         let conn = self.conn().await?;
         let ids = repo_ids_json(repo_ids)?;
         let state = filter.state.map(IssueState::as_str);
+        let progress = filter.progress.map(IssueProgress::as_str);
         let pattern = filter.query.as_deref().map(like_pattern);
         let fetch = i64::from(filter.limit) + 1;
         // Rowids grow with each insert, so this is the order issues were opened. The
@@ -414,7 +468,7 @@ impl Database {
                 "SELECT {COLUMNS} FROM issues
                  WHERE repo_id IN (SELECT value FROM json_each(?1)) AND {MATCHES}
                  ORDER BY rowid DESC
-                 LIMIT ?6 OFFSET ?7"
+                 LIMIT ?7 OFFSET ?8"
             ),
             sqlite::params![
                 ids,
@@ -422,6 +476,7 @@ impl Database {
                 pattern.as_deref(),
                 filter.author_user_id.as_deref(),
                 filter.assignee_user_id.as_deref(),
+                progress,
                 fetch,
                 i64::from(filter.offset)
             ],
@@ -430,6 +485,47 @@ impl Database {
         let has_more = rows.len() > filter.limit as usize;
         rows.truncate(filter.limit as usize);
         Ok((rows, has_more))
+    }
+
+    /// How many issues across `repo_ids` match `filter`, ignoring its paging.
+    pub async fn count_issues_in_repos(
+        &self,
+        repo_ids: &[String],
+        filter: &IssueFilter,
+    ) -> Result<u64, String> {
+        if repo_ids.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn().await?;
+        let ids = repo_ids_json(repo_ids)?;
+        let state = filter.state.map(IssueState::as_str);
+        let progress = filter.progress.map(IssueProgress::as_str);
+        let pattern = filter.query.as_deref().map(like_pattern);
+        let mut rows = conn
+            .query(
+                &format!(
+                    "SELECT COUNT(*) FROM issues
+                     WHERE repo_id IN (SELECT value FROM json_each(?1)) AND {MATCHES}"
+                ),
+                sqlite::params![
+                    ids,
+                    state,
+                    pattern.as_deref(),
+                    filter.author_user_id.as_deref(),
+                    filter.assignee_user_id.as_deref(),
+                    progress
+                ],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let count: i64 = rows
+            .next()
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("Count returned no row")?
+            .get(0)
+            .map_err(|e| e.to_string())?;
+        Ok(u64::try_from(count).unwrap_or_default())
     }
 
     /// Open and closed issue counts across `repo_ids`.
@@ -454,8 +550,10 @@ impl Database {
         tally_states(rows).await
     }
 
-    /// Applies the present fields of `edit`. Reopening clears `closed_at`; closing
-    /// stamps it with `now`.
+    /// Applies the present fields of `edit`. Reopening clears `closed_at` and starts the
+    /// issue again at `todo`, unless the edit names a progress; closing stamps `closed_at`
+    /// with `now`. Naming the state an issue already has changes nothing else, so a
+    /// title edit that repeats `open` keeps the issue's progress.
     pub async fn edit_issue(
         &self,
         issue_id: &str,
@@ -464,6 +562,7 @@ impl Database {
     ) -> Result<(), String> {
         let conn = self.conn().await?;
         let state = edit.state.map(IssueState::as_str);
+        let progress = edit.progress.map(IssueProgress::as_str);
         conn.execute(
             "UPDATE issues SET
                 title = COALESCE(?2, title),
@@ -473,6 +572,9 @@ impl Database {
                     WHEN ?4 = 'closed' AND state <> 'closed' THEN ?5
                     WHEN ?4 = 'open' THEN NULL
                     ELSE closed_at END,
+                progress = COALESCE(?6, CASE
+                    WHEN ?4 = 'open' AND state <> 'open' THEN 'todo'
+                    ELSE progress END),
                 updated_at = ?5
              WHERE id = ?1",
             sqlite::params![
@@ -480,7 +582,8 @@ impl Database {
                 edit.title.as_deref(),
                 edit.body.as_deref(),
                 state,
-                now
+                now,
+                progress
             ],
         )
         .await
