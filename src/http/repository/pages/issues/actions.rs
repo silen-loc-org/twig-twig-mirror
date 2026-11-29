@@ -296,6 +296,74 @@ pub async fn progress_handler(
 }
 
 #[derive(Debug, Deserialize)]
+pub(super) struct MoveForm {
+    column: String,
+}
+
+/// `POST /{namespace}/{repo}/issues/{number}/move` with `column` set to `todo`,
+/// `in_progress`, `in_review`, or `closed`. Drops an issue into a column of the board in
+/// one change: `closed` closes it, and any other column opens it at that progress, so a
+/// closed issue dragged to In review is reopened straight into In review. Answers
+/// `204 No Content`, because the board's script makes the request and moves the card.
+#[post("/{namespace}/{repo}/issues/{number:\\d+}/move")]
+pub async fn move_handler(
+    req: HttpRequest,
+    server: web::Data<config::Server>,
+    auth_state: web::Data<TwigContext>,
+    path: web::Path<IssuePath>,
+    form: web::Form<MoveForm>,
+) -> HttpResponse {
+    let (state, progress) = match form.column.as_str() {
+        "closed" => (IssueState::Closed, None),
+        other => match IssueProgress::parse(other) {
+            Some(progress) => (IssueState::Open, Some(progress)),
+            None => {
+                return issue_error_response(IssueError::Invalid(
+                    "Unknown board column for an issue".to_string(),
+                ));
+            }
+        },
+    };
+    let (writer, issue) = match target(
+        &req,
+        &server,
+        &auth_state,
+        &path.namespace,
+        &path.repo,
+        path.number,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let actor = Actor {
+        user_id: &writer.user.id,
+    };
+    let scope = RepoRef {
+        repo_id: &writer.repo_id,
+        namespace: &path.namespace,
+    };
+    match issues::change(
+        auth_state.db(),
+        &scope,
+        &issue,
+        &actor,
+        &writer.permissions,
+        IssueChange {
+            state: Some(state),
+            progress,
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        Ok(_) => HttpResponse::NoContent().finish(),
+        Err(error) => issue_error_response(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 pub(super) struct IssueEditForm {
     #[serde(default)]
     title: String,

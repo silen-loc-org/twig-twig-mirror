@@ -64,7 +64,9 @@ reached from the **Issues** link in the masthead.
 - **List** and **Board** switch the view. The board shows every state as four
   columns (**Todo**, **In progress**, **In review**, **Closed**), each with its
   newest fifty issues and its total. It keeps the search and author and assignee
-  boxes, and drops the state tabs.
+  boxes, and drops the state tabs. Signed-in viewers drag cards between columns
+  (or press Alt+Left or Alt+Right on a focused card) to close, reopen, or set
+  progress. The page is wider than other pages so the four columns fit.
 
 ### Namespace (`/{namespace}`)
 

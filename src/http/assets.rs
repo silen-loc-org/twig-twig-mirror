@@ -73,6 +73,12 @@ const ASSETS: &[Asset] = &[
         body: include_bytes!("../../assets/issue-composer.js"),
     },
     Asset {
+        stem: "issue-board",
+        extension: "js",
+        content_type: "application/javascript; charset=utf-8",
+        body: include_bytes!("../../assets/issue-board.js"),
+    },
+    Asset {
         stem: "quill",
         extension: "js",
         content_type: "application/javascript; charset=utf-8",

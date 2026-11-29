@@ -34,6 +34,18 @@ Each card names its repository and number. The board takes the search and author
 and assignee filters, but not the Open, Closed, and All tabs, because it shows every
 state at once. A column shows its newest 50 issues and the total it holds.
 
+Signed in, you can drag a card to another column to move the issue. With the
+keyboard, focus a card's title and press Alt+Left or Alt+Right. Dropping a card on
+**Closed** closes the issue. Dropping an open card on another column sets its
+progress. Dropping a closed card on an open column reopens it at that column's
+progress, in one change. The same rules apply as on the issue page: if you may not
+change the issue, the card goes back and the board says why. The script posts to
+`POST /{namespace}/{repo}/issues/{number}/move` with `column` set to `todo`,
+`in_progress`, `in_review`, or `closed`, which answers `204 No Content`.
+
+The `/issues` page is wider than the rest of the app (up to 120rem), so the board's
+four columns fit side by side on large screens.
+
 Signed-in viewers can open an issue from that list with **New issue**. It lists
 the repositories you may open an issue in: the namespaces you belong to, where
 you may view. Pick one and **Continue** opens that repository's New issue form.
@@ -68,6 +80,7 @@ of returning a wrong result. For example, creating an issue with a label answers
 | Edit the title or description, close, or reopen | The author, or anyone with `push_changes` |
 | Assign or unassign members | Anyone with `push_changes` |
 | Set progress on an open issue | The author, or anyone with `push_changes` |
+| Move an issue on the board | The author, or anyone with `push_changes` |
 | Edit or delete a comment | Its author only |
 
 Assignees must be members of the namespace. Naming anyone else is refused with

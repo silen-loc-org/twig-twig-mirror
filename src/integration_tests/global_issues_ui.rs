@@ -315,7 +315,14 @@ async fn board_puts_each_issue_in_its_progress_column_and_the_switch_reaches_it(
     assert!(columns[0].contains("Planned work"));
     assert!(!columns[0].contains("Doing work"));
     assert!(columns[1].contains("Doing work"));
-    assert!(columns[2].contains("No issues"), "nothing is in review");
+    assert!(
+        columns[2].contains("<ul class=\"twig-board-cards\"></ul>"),
+        "nothing is in review, but the column still takes a drop"
+    );
+    assert!(
+        !board.contains("draggable=\"true\"") && !board.contains("/assets/issue-board-"),
+        "an anonymous visitor cannot move cards"
+    );
     assert!(
         columns[3].contains("Finished work"),
         "closed issues sit in Closed"

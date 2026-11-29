@@ -127,6 +127,7 @@ fn configure_repository_routes(cfg: &mut web::ServiceConfig) {
         .service(repository::pages::issue_delete_comment_handler)
         .service(repository::pages::issue_state_handler)
         .service(repository::pages::issue_progress_handler)
+        .service(repository::pages::issue_move_handler)
         .service(repository::pages::issue_edit_handler)
         .service(repository::pages::issue_assignees_handler)
         .service(repository::pages::pulls_tab_handler)
