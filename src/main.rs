@@ -168,6 +168,9 @@ fn main() -> std::io::Result<()> {
                 .wrap(actix_web::middleware::from_fn(
                     http::security::security_headers,
                 ))
+                .wrap(actix_web::middleware::from_fn(
+                    http::api::github::log_error_responses,
+                ))
                 .configure(http::routes::configure_routes)
         })
         .bind(bind_address)?

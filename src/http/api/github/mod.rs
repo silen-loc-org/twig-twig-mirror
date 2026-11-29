@@ -4,7 +4,15 @@
 //!
 //! Issues and pull requests are served here; GraphQL is in `graphql`.
 
-use actix_web::{HttpRequest, HttpResponse, get, http::StatusCode, patch, post, web};
+use actix_web::{
+    Error, HttpRequest, HttpResponse,
+    body::MessageBody,
+    dev::{ServiceRequest, ServiceResponse},
+    get,
+    http::{Method, StatusCode},
+    middleware::Next,
+    patch, post, web,
+};
 use serde::{Deserialize, Serialize};
 
 use super::shared::{numeric_id, origin};
@@ -146,6 +154,48 @@ pub struct IssuePath {
     pub owner: String,
     pub repo: String,
     pub number: i64,
+}
+
+/// Logs every error the GitHub-compatible API answers, with its method, path and status,
+/// so failures appear in the server log. Server errors log at `error` and client errors
+/// at `warn`. Detail for internal failures is logged where it occurs. Requests outside
+/// `/api/v3/` pass through untouched.
+pub async fn log_error_responses<B>(
+    req: ServiceRequest,
+    next: Next<B>,
+) -> Result<ServiceResponse<B>, Error>
+where
+    B: MessageBody + 'static,
+{
+    if !req.path().starts_with("/api/v3/") {
+        return next.call(req).await;
+    }
+    let method = req.method().clone();
+    let path = req.path().to_owned();
+    match next.call(req).await {
+        Ok(response) => {
+            log_error_status(&method, &path, response.status());
+            Ok(response)
+        }
+        Err(failure) => {
+            log_error_status(&method, &path, failure.as_response_error().status_code());
+            Err(failure)
+        }
+    }
+}
+
+fn log_error_status(method: &Method, path: &str, status: StatusCode) {
+    if status.is_server_error() {
+        log::error!(
+            "GitHub API request failed: {method} {path} -> {}",
+            status.as_u16()
+        );
+    } else if status.is_client_error() {
+        log::warn!(
+            "GitHub API request rejected: {method} {path} -> {}",
+            status.as_u16()
+        );
+    }
 }
 
 /// GitHub's error body. Validation errors may add `errors`; Twig sends the message only.
