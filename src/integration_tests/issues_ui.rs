@@ -657,3 +657,80 @@ async fn progress_is_set_from_the_issue_page_and_starts_over_on_reopen() {
         "reopening starts at todo"
     );
 }
+
+#[derive(serde::Serialize)]
+struct MoveFormBody<'a> {
+    column: &'a str,
+}
+
+#[actix_web::test]
+async fn board_moves_close_reopen_and_set_progress_in_one_request() {
+    let root = format!("/tmp/test_twig_issues_board_move_{}", uuid::Uuid::new_v4());
+    let (app, db) = create_test_service_with_db_in(&root).await;
+    let (user, namespace, repo) = seed_owner_repo(&db, &root).await;
+    let auth_state = auth::TwigContext::new(db.clone(), "secure".to_string());
+    let session = auth_state
+        .create_session(user.id.clone())
+        .await
+        .expect("session");
+    let cookie = || actix_web::cookie::Cookie::new("session", session.clone());
+    let page = format!("/{namespace}/{repo}/issues/1");
+    let move_to = |column: &'static str, signed_in: bool| {
+        let mut request = test::TestRequest::post()
+            .uri(&format!("{page}/move"))
+            .set_form(MoveFormBody { column });
+        if signed_in {
+            request = request.cookie(cookie());
+        }
+        request.to_request()
+    };
+
+    let opened = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&format!("/{namespace}/{repo}/issues/new"))
+            .cookie(cookie())
+            .set_form(IssueForm {
+                title: "Ship the board",
+                body: "",
+            })
+            .to_request(),
+    )
+    .await;
+    assert_eq!(opened.status(), StatusCode::SEE_OTHER);
+
+    let board = signed_in_body(&app, "/issues?view=board", &session).await;
+    assert!(
+        board.contains(&format!("data-move=\"{page}/move\"")),
+        "the card knows where to post a drop"
+    );
+    assert!(board.contains("draggable=\"true\""));
+    assert!(board.contains("/assets/issue-board-"));
+
+    let anonymous = test::call_service(&app, move_to("in_progress", false)).await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+    let unknown = test::call_service(&app, move_to("done", true)).await;
+    assert_eq!(unknown.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let started = test::call_service(&app, move_to("in_progress", true)).await;
+    assert_eq!(started.status(), StatusCode::NO_CONTENT);
+    let after_start = signed_in_body(&app, &page, &session).await;
+    assert!(after_start.contains("value=\"in_progress\" selected"));
+
+    let closed = test::call_service(&app, move_to("closed", true)).await;
+    assert_eq!(closed.status(), StatusCode::NO_CONTENT);
+    let after_close = signed_in_body(&app, &page, &session).await;
+    assert!(
+        !after_close.contains("Set progress"),
+        "dropping on Closed closes the issue"
+    );
+
+    let reopened = test::call_service(&app, move_to("in_review", true)).await;
+    assert_eq!(reopened.status(), StatusCode::NO_CONTENT);
+    let after_reopen = signed_in_body(&app, &page, &session).await;
+    assert!(
+        after_reopen.contains("value=\"in_review\" selected"),
+        "a closed issue dropped on In review reopens straight into In review"
+    );
+}

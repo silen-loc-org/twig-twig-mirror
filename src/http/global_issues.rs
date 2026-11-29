@@ -489,6 +489,9 @@ fn render(view: &View, listing: &Listing, signed_in: bool) -> Markup {
         }
     };
     html! {
+        // Marks the page as wide, so the board's columns get room. See `.twig-wide` in
+        // twig.css.
+        div class="twig-wide" {
         section class="twig-pagehead" {
             h1 class="twig-section" { "Issues" }
         }
@@ -553,37 +556,50 @@ fn render(view: &View, listing: &Listing, signed_in: bool) -> Markup {
                     }
                 }
                 Body::Board(columns) => {
-                    (render_board(columns))
+                    (render_board(columns, signed_in))
                 }
             }
+        }
         }
     }
 }
 
 /// The board: one column per progress, then Closed. Each column shows its newest issues,
 /// and how many issues it holds in all.
-fn render_board(columns: &[BoardColumn]) -> Markup {
+///
+/// A signed-in visitor can drag a card to another column; `issue-board.js` posts the drop
+/// to the issue's `move` route and moves the card once the server agrees. The server
+/// decides who may move what, so a refused drop puts the card back and says why.
+fn render_board(columns: &[BoardColumn], signed_in: bool) -> Markup {
     html! {
-        div class="twig-board" {
+        @if signed_in {
+            p class="twig-hint twig-board-help" { "Drag a card to another column to move the issue, or focus it and press Alt+Left or Alt+Right." }
+            p class="twig-board-status twig-hint" role="status" aria-live="polite" {}
+            script src=(crate::http::assets::url("issue-board.js")) defer {}
+        }
+        div class="twig-board" data-board-movable=[signed_in.then_some("true")] {
             @for board_column in columns {
                 @let heading = format!("board-{}", board_column.column.key());
-                section class="twig-board-column" aria-labelledby=(heading) {
+                section class="twig-board-column" aria-labelledby=(heading) data-column=(board_column.column.key()) {
                     header class="twig-board-head" {
                         h2 class="twig-label" id=(heading) {
                             (board_column.column.label())
                             " "
-                            span class="twig-board-count" { (board_column.total) }
+                            span class="twig-board-count" data-board-count { (board_column.total) }
                         }
                     }
-                    @if board_column.rows.is_empty() {
-                        p class="twig-hint" { "No issues" }
-                    } @else {
-                        ul class="twig-board-cards" {
-                            @for row in &board_column.rows {
-                                li class="twig-board-card" { (board_card(row)) }
+                    // The list is there even when empty, so a card can be dropped into it.
+                    ul class="twig-board-cards" {
+                        @for row in &board_column.rows {
+                            @let (namespace, repo, number) = (&row.namespace, &row.repo, row.issue.number);
+                            li class="twig-board-card"
+                                draggable=[signed_in.then_some("true")]
+                                data-move=(format!("/{namespace}/{repo}/issues/{number}/move")) {
+                                (board_card(row))
                             }
                         }
                     }
+                    p class="twig-hint twig-board-empty" { "No issues" }
                     @if board_column.total > board_column.rows.len() as u64 {
                         p class="twig-hint" {
                             "Showing the newest " (board_column.rows.len()) " of " (board_column.total) "."

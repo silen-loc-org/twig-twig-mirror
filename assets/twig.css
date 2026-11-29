@@ -101,6 +101,7 @@
 
     /* Measures */
     --twig-page-max: 76rem;
+    --twig-page-max-wide: 120rem;
     --twig-measure-prose: 42rem;
     --twig-measure-form: 26rem;
     --twig-measure-slide: 50rem;
@@ -3534,16 +3535,28 @@ body.twig-workspace-shell {
     }
 }
 
+/* The global Issues page uses a wider page than the rest of the app, so the board's
+   columns and the list's long titles get room on wide screens. */
+.twig-shell:has(.twig-wide) .twig-page {
+    max-inline-size: var(--twig-page-max-wide);
+}
+
 /* The board on /issues: one column per progress, then Closed. Narrow screens stack the
-   columns; wider ones show them side by side. */
+   columns, medium ones show two side by side, and wide ones show all four. */
 .twig-board {
     display: grid;
     gap: var(--twig-space-4);
     grid-template-columns: minmax(0, 1fr);
-    align-items: start;
+    align-items: stretch;
 }
 
 @media (min-width: 48rem) {
+    .twig-board {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@media (min-width: 80rem) {
     .twig-board {
         grid-template-columns: repeat(4, minmax(0, 1fr));
     }
@@ -3556,10 +3569,31 @@ body.twig-workspace-shell {
     min-inline-size: 0;
     padding: var(--twig-space-3);
     border: 1px solid var(--twig-rule);
+    border-radius: var(--twig-radius-lg);
+    background: var(--twig-surface-1);
+    transition: border-color 120ms ease, background-color 120ms ease;
 }
 
-.twig-board-column > .twig-hint {
+/* The column a dragged card would land in. */
+.twig-board-column.is-over {
+    border-color: var(--twig-rule-strong);
+    border-style: dashed;
+    background: var(--twig-surface-2);
+}
+
+.twig-board-column > .twig-hint,
+.twig-board-help,
+.twig-board-status {
     margin: 0;
+}
+
+.twig-board-status:empty {
+    display: none;
+}
+
+/* The empty note shows only while the column has no cards. */
+.twig-board-cards:not(:empty) + .twig-board-empty {
+    display: none;
 }
 
 .twig-board-head .twig-label {
@@ -3571,10 +3605,13 @@ body.twig-workspace-shell {
     font-weight: 400;
 }
 
+/* The cards grow to fill the column, so the whole column takes a drop. */
 .twig-board-cards {
     display: flex;
+    flex: 1 1 auto;
     flex-direction: column;
     gap: var(--twig-space-2);
+    min-block-size: var(--twig-space-12);
     margin: 0;
     padding: 0;
     list-style: none;
@@ -3587,7 +3624,32 @@ body.twig-workspace-shell {
     min-inline-size: 0;
     padding: var(--twig-space-3);
     border: 1px solid var(--twig-rule);
+    border-radius: var(--twig-radius);
+    background: var(--twig-surface-0);
     overflow-wrap: anywhere;
+}
+
+/* The meta line is sized for a list row; on a card it sits under the title. */
+.twig-board-card .twig-row-meta {
+    flex: none;
+    text-align: start;
+}
+
+.twig-board-card[draggable="true"] {
+    cursor: grab;
+}
+
+.twig-board-card[draggable="true"]:hover {
+    border-color: var(--twig-rule-strong);
+}
+
+.twig-board-card.is-dragging {
+    opacity: 0.5;
+    cursor: grabbing;
+}
+
+.twig-board-card.is-saving {
+    opacity: 0.7;
 }
 
 .twig-board-card-title {
