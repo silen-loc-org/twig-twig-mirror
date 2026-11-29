@@ -7,6 +7,7 @@
 
 use async_graphql::{Context, Enum, Interface, Object, Result, Union};
 
+use super::mutations::{CommentSubject, parse_comment_id};
 use super::{
     BotNode, CommentNode, CommitNode, CommitRef, GqlContext, IssueNode, MannequinNode, OpenRepo,
     OrganizationNode, Page, PageInfo, PullRequestNode, ReactionUsersNode, RepositoryNode,
@@ -166,6 +167,7 @@ pub async fn reaction_groups(g: &GqlContext, target_key: &str) -> Result<Vec<Rea
 #[graphql(field(name = "reaction_groups", ty = "Vec<ReactionGroupNode>"))]
 pub enum Reactable {
     PullRequest(PullRequestNode),
+    Issue(IssueNode),
     IssueComment(CommentNode),
     PullRequestReview(ReviewNode),
     PullRequestReviewComment(ReviewCommentNode),
@@ -458,6 +460,7 @@ pub async fn lookup_node(g: &GqlContext, id: &str) -> Result<Option<Node>> {
             Ok(Some(Node::Issue(IssueNode::new(&open, issue, g))))
         }
         "C" => Ok(commit_for(g, id).await?.map(Node::Commit)),
+        "IC" => Ok(comment_for(g, id).await?.map(Node::IssueComment)),
         "U" => {
             let body = id.strip_prefix("U_").unwrap_or_default();
             let user_id = unhex(body)?;
@@ -476,6 +479,61 @@ pub async fn lookup_node(g: &GqlContext, id: &str) -> Result<Option<Node>> {
             }
         }
         _ => Ok(None),
+    }
+}
+
+/// The conversation comment an `IC_` ID names, on a request or an issue of this repository.
+/// An ID that names nothing in the repository resolves to `null`.
+async fn comment_for(g: &GqlContext, id: &str) -> Result<Option<CommentNode>> {
+    match parse_comment_id("IC", id) {
+        Some(CommentSubject::Pull {
+            owner,
+            name,
+            number,
+            row,
+        }) => {
+            let Ok(open) = open_repo(g, &owner, &name).await else {
+                return Ok(None);
+            };
+            let scope = PullScope {
+                repo_id: &open.repo_id,
+            };
+            let Ok(pull) = pulls::get(&g.db, &scope, number).await else {
+                return Ok(None);
+            };
+            let comment = g.db.get_pull_request_comment(row).await.map_err(internal)?;
+            Ok(comment
+                .filter(|comment| comment.pull_request_id == pull.id)
+                .map(|comment| {
+                    CommentNode::for_pull_comment(&g.origin, &owner, &name, number, comment)
+                }))
+        }
+        Some(CommentSubject::Issue { owner, name, row }) => {
+            let Ok(open) = open_repo(g, &owner, &name).await else {
+                return Ok(None);
+            };
+            let Some(comment) = g.db.get_issue_comment(row).await.map_err(internal)? else {
+                return Ok(None);
+            };
+            let Some(issue) =
+                g.db.get_issue_by_id(&comment.issue_id)
+                    .await
+                    .map_err(internal)?
+            else {
+                return Ok(None);
+            };
+            if issue.repo_id != open.repo_id {
+                return Ok(None);
+            }
+            Ok(Some(CommentNode::for_issue_comment(
+                &g.origin,
+                &owner,
+                &name,
+                issue.number,
+                comment,
+            )))
+        }
+        None => Ok(None),
     }
 }
 

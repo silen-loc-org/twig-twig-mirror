@@ -579,3 +579,198 @@ async fn schema_names_the_types_clients_use() {
     assert_eq!(types["data"]["reactable"]["kind"], "INTERFACE");
     assert_eq!(types["data"]["timeline"]["kind"], "UNION");
 }
+
+/// The fields and argument types the GitHub client selects for a request and an issue: the
+/// timeline `last:` argument and merge-queue `reason`, issue viewer rights and timeline,
+/// comment paging back with `before:`, `ID` variables, and `Reactable` on an issue.
+#[actix_web::test]
+async fn client_reads_and_writes_the_request_and_issue_fields_it_selects() {
+    let root = format!("/tmp/test_twig_client_fields_{}", uuid::Uuid::new_v4());
+    let (app, auth, repository_id, pull_id, number, namespace, repo, _db, _user) =
+        seeded_request(&root).await;
+
+    // A merge-queue removal is listed nowhere, but the request's timeline accepts the arguments.
+    let pull = graphql(
+        &app,
+        &auth,
+        r"query($owner: String!, $name: String!, $number: Int!, $ids: [ID!]!) {
+            repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {
+                    timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+                        filteredCount
+                        nodes {
+                            __typename
+                            ... on RemovedFromMergeQueueEvent { id createdAt reason }
+                        }
+                    }
+                }
+            }
+            nodes(ids: $ids) { __typename }
+        }",
+        serde_json::json!({
+            "owner": namespace, "name": repo, "number": number, "ids": [pull_id],
+        }),
+    )
+    .await;
+    assert!(pull["errors"].is_null(), "pull timeline: {pull}");
+    assert_eq!(
+        pull["data"]["repository"]["pullRequest"]["timelineItems"]["filteredCount"],
+        0
+    );
+    assert_eq!(
+        pull["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"],
+        serde_json::json!([])
+    );
+    assert_eq!(pull["data"]["nodes"][0]["__typename"], "PullRequest");
+
+    let created = graphql(
+        &app,
+        &auth,
+        r#"mutation($repository: ID!) {
+            createIssue(input: {repositoryId: $repository, title: "Crash"}) {
+                issue { id number }
+            }
+        }"#,
+        serde_json::json!({"repository": repository_id}),
+    )
+    .await;
+    assert!(created["errors"].is_null(), "create issue: {created}");
+    let issue_id = created["data"]["createIssue"]["issue"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let issue_number = created["data"]["createIssue"]["issue"]["number"]
+        .as_i64()
+        .unwrap();
+
+    let mut comment_ids = Vec::new();
+    for body in ["First.", "Second."] {
+        let added = graphql(
+            &app,
+            &auth,
+            r"mutation($subject: ID!, $body: String!) {
+                addComment(input: {subjectId: $subject, body: $body}) {
+                    commentEdge { node { id } }
+                }
+            }",
+            serde_json::json!({"subject": issue_id, "body": body}),
+        )
+        .await;
+        assert!(added["errors"].is_null(), "comment: {added}");
+        comment_ids.push(
+            added["data"]["addComment"]["commentEdge"]["node"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+
+    let issue = graphql(
+        &app,
+        &auth,
+        r#"query($owner: String!, $name: String!, $number: Int!) {
+            repository(owner: $owner, name: $name) {
+                issue(number: $number) {
+                    viewerCanUpdate
+                    viewerCanClose
+                    viewerCanReopen
+                    timelineItems(last: 100, itemTypes: [CLOSED_EVENT]) {
+                        totalCount
+                        filteredCount
+                        nodes {
+                            __typename
+                            ... on ClosedEvent { id createdAt actor { login avatarUrl } }
+                        }
+                    }
+                    closedByPullRequestsReferences(first: 20, includeClosedPrs: true) {
+                        nodes { number }
+                    }
+                    labels(first: 100, after: null) { nodes { name } }
+                    assignees(first: 100, after: null) { pageInfo { hasNextPage } nodes { login } }
+                    comments(last: 1) {
+                        totalCount
+                        pageInfo { hasPreviousPage hasNextPage startCursor }
+                        nodes { body }
+                    }
+                }
+                object(expression: "HEAD:.github/ISSUE_TEMPLATE") {
+                    ... on Tree { entries { name object { ... on Blob { text isTruncated } } } }
+                }
+                issueTemplates { filename labels(first: 50) { nodes { name } } }
+            }
+        }"#,
+        serde_json::json!({"owner": namespace, "name": repo, "number": issue_number}),
+    )
+    .await;
+    assert!(issue["errors"].is_null(), "issue: {issue}");
+    let node = &issue["data"]["repository"]["issue"];
+    assert_eq!(node["viewerCanUpdate"], true, "the caller opened it");
+    assert_eq!(node["viewerCanClose"], true);
+    assert_eq!(node["viewerCanReopen"], true);
+    assert_eq!(node["timelineItems"]["totalCount"], 0);
+    assert_eq!(node["timelineItems"]["filteredCount"], 0);
+    assert_eq!(
+        node["closedByPullRequestsReferences"]["nodes"],
+        serde_json::json!([])
+    );
+    assert_eq!(node["comments"]["totalCount"], 2);
+    // `last: 1` keeps the newest comment and says there are older ones before it.
+    assert_eq!(node["comments"]["nodes"][0]["body"], "Second.");
+    assert_eq!(node["comments"]["pageInfo"]["hasPreviousPage"], true);
+    assert_eq!(node["comments"]["pageInfo"]["hasNextPage"], false);
+    assert_eq!(node["comments"]["pageInfo"]["startCursor"], "1");
+    assert!(issue["data"]["repository"]["object"].is_null());
+    assert_eq!(
+        issue["data"]["repository"]["issueTemplates"],
+        serde_json::json!([])
+    );
+
+    // Walk back to the first comment with `before:` the start cursor.
+    let older = graphql(
+        &app,
+        &auth,
+        r"query($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
+            repository(owner: $owner, name: $name) {
+                issue(number: $number) {
+                    comments(last: 1, before: $cursor) {
+                        pageInfo { hasPreviousPage hasNextPage startCursor }
+                        nodes { body }
+                    }
+                }
+            }
+        }",
+        serde_json::json!({
+            "owner": namespace, "name": repo, "number": issue_number, "cursor": "1",
+        }),
+    )
+    .await;
+    assert!(older["errors"].is_null(), "older: {older}");
+    let older = &older["data"]["repository"]["issue"]["comments"];
+    assert_eq!(older["nodes"][0]["body"], "First.");
+    assert_eq!(older["pageInfo"]["hasPreviousPage"], false);
+    assert_eq!(older["pageInfo"]["hasNextPage"], true);
+    assert_eq!(older["pageInfo"]["startCursor"], "0");
+
+    // A comment names its issue, and an issue is `Reactable`.
+    let by_comment = graphql(
+        &app,
+        &auth,
+        r"query($comment: ID!, $issue: ID!) {
+            comment: node(id: $comment) {
+                ... on IssueComment { issue { id number } }
+            }
+            reactable: node(id: $issue) {
+                ... on Reactable { __typename }
+            }
+        }",
+        serde_json::json!({"comment": comment_ids[0], "issue": issue_id}),
+    )
+    .await;
+    assert!(by_comment["errors"].is_null(), "by comment: {by_comment}");
+    assert_eq!(by_comment["data"]["comment"]["issue"]["id"], issue_id);
+    assert_eq!(
+        by_comment["data"]["comment"]["issue"]["number"],
+        issue_number
+    );
+    assert_eq!(by_comment["data"]["reactable"]["__typename"], "Issue");
+}
