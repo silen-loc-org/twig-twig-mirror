@@ -15,7 +15,7 @@ use crate::{
     config,
     db::{
         Database,
-        issues::{Issue, IssueFilter, IssueState},
+        issues::{Issue, IssueFilter, IssueProgress, IssueState},
     },
     http::view::{percent_encode, render_error, render_layout},
     issues::{self, AccountFilter, Viewer, VisibleRepo},
@@ -27,16 +27,19 @@ const PAGE_SIZE: u32 = 50;
 #[derive(serde::Deserialize)]
 pub struct GlobalIssuesQuery {
     state: Option<String>,
+    view: Option<String>,
     q: Option<String>,
     author: Option<String>,
     assignee: Option<String>,
     page: Option<u32>,
 }
 
-/// The view as the visitor asked for it. Kept for the form, the tab links, and the pager.
+/// The view as the visitor asked for it. Kept for the form, the links, and the pager.
 struct View {
-    /// `open`, `closed`, or `all`.
+    /// `open`, `closed`, or `all`. The list uses it; the board shows every state.
     state: &'static str,
+    /// The board rather than the list.
+    board: bool,
     q: String,
     author: String,
     assignee: String,
@@ -55,6 +58,7 @@ impl View {
         };
         Self {
             state,
+            board: query.view.as_deref() == Some("board"),
             q: trimmed(&query.q),
             author: trimmed(&query.author),
             assignee: trimmed(&query.assignee),
@@ -62,9 +66,14 @@ impl View {
         }
     }
 
-    /// A link to `/issues` that keeps the search and account filters in place.
-    fn href(&self, state: &str, page: u32) -> String {
-        let mut pairs = vec![("state", state.to_string())];
+    /// A link to `/issues` that keeps the search and account filters in place. The list
+    /// link names a state and a page; the board link names neither.
+    fn link(&self, board: bool, state: &str, page: u32) -> String {
+        let mut pairs = vec![if board {
+            ("view", "board".to_string())
+        } else {
+            ("state", state.to_string())
+        }];
         if !self.q.is_empty() {
             pairs.push(("q", self.q.clone()));
         }
@@ -74,7 +83,7 @@ impl View {
         if !self.assignee.is_empty() {
             pairs.push(("assignee", self.assignee.clone()));
         }
-        if page > 1 {
+        if !board && page > 1 {
             pairs.push(("page", page.to_string()));
         }
         let query = pairs
@@ -86,6 +95,53 @@ impl View {
     }
 }
 
+/// A column of the board: open issues at one progress, or every closed issue.
+#[derive(Clone, Copy)]
+enum Column {
+    Open(IssueProgress),
+    Closed,
+}
+
+impl Column {
+    /// The columns, left to right.
+    const ALL: [Column; 4] = [
+        Column::Open(IssueProgress::Todo),
+        Column::Open(IssueProgress::InProgress),
+        Column::Open(IssueProgress::InReview),
+        Column::Closed,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Open(progress) => progress.as_str(),
+            Self::Closed => "closed",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Open(progress) => progress.label(),
+            Self::Closed => "Closed",
+        }
+    }
+
+    /// The filter that selects this column's issues from `base`.
+    fn filter(self, base: &IssueFilter) -> IssueFilter {
+        match self {
+            Self::Open(progress) => IssueFilter {
+                state: Some(IssueState::Open),
+                progress: Some(progress),
+                ..base.clone()
+            },
+            Self::Closed => IssueFilter {
+                state: Some(IssueState::Closed),
+                progress: None,
+                ..base.clone()
+            },
+        }
+    }
+}
+
 /// One listed issue with the names its row shows.
 struct Row {
     issue: Issue,
@@ -94,12 +150,25 @@ struct Row {
     author: String,
 }
 
-/// What the page shows for one view.
+/// What the page shows for one view. The counts are the same for both views.
 struct Listing {
-    rows: Vec<Row>,
-    has_more: bool,
     open: u64,
     closed: u64,
+    body: Body,
+}
+
+enum Body {
+    /// One page of the list.
+    List { rows: Vec<Row>, has_more: bool },
+    /// Every column of the board, left to right.
+    Board(Vec<BoardColumn>),
+}
+
+/// One board column: its newest issues, and how many issues it holds in all.
+struct BoardColumn {
+    column: Column,
+    rows: Vec<Row>,
+    total: u64,
 }
 
 /// The signed-in visitor.
@@ -288,7 +357,8 @@ fn render_picker(signed_in: bool, repos: &[VisibleRepo], refused: bool) -> Marku
     }
 }
 
-/// Loads the counts and one page of issues across every repository the viewer may read.
+/// Loads the counts and the issues for the view, across every repository the viewer may
+/// read.
 async fn load(
     db: &Database,
     root: &str,
@@ -311,8 +381,38 @@ async fn load(
     // A name that matches no account lists nothing, rather than everything.
     let names_no_one =
         matches!(author, AccountFilter::NoOne) || matches!(assignee, AccountFilter::NoOne);
-    let (rows, has_more) = if names_no_one {
-        (Vec::new(), false)
+    let base = IssueFilter {
+        query: (!view.q.is_empty()).then(|| view.q.clone()),
+        author_user_id: only_id(author),
+        assignee_user_id: only_id(assignee),
+        limit: PAGE_SIZE,
+        offset: 0,
+        ..Default::default()
+    };
+
+    let body = if view.board {
+        let mut columns = Vec::with_capacity(Column::ALL.len());
+        for column in Column::ALL {
+            let (rows, total) = if names_no_one {
+                (Vec::new(), 0)
+            } else {
+                let filter = column.filter(&base);
+                let (found, _) = db.list_issues_in_repos(&repo_ids, &filter).await?;
+                let total = db.count_issues_in_repos(&repo_ids, &filter).await?;
+                (attach_names(db, &repos, found).await, total)
+            };
+            columns.push(BoardColumn {
+                column,
+                rows,
+                total,
+            });
+        }
+        Body::Board(columns)
+    } else if names_no_one {
+        Body::List {
+            rows: Vec::new(),
+            has_more: false,
+        }
     } else {
         let filter = IssueFilter {
             state: match view.state {
@@ -320,21 +420,16 @@ async fn load(
                 "all" => None,
                 _ => Some(IssueState::Open),
             },
-            query: (!view.q.is_empty()).then(|| view.q.clone()),
-            author_user_id: only_id(author),
-            assignee_user_id: only_id(assignee),
-            limit: PAGE_SIZE,
             offset: (view.page - 1).saturating_mul(PAGE_SIZE),
+            ..base
         };
-        db.list_issues_in_repos(&repo_ids, &filter).await?
+        let (found, has_more) = db.list_issues_in_repos(&repo_ids, &filter).await?;
+        Body::List {
+            rows: attach_names(db, &repos, found).await,
+            has_more,
+        }
     };
-    let rows = attach_names(db, &repos, rows).await;
-    Ok(Listing {
-        rows,
-        has_more,
-        open,
-        closed,
-    })
+    Ok(Listing { open, closed, body })
 }
 
 /// The account ID an account filter names, if it names one.
@@ -377,10 +472,18 @@ async fn attach_names(db: &Database, repos: &[VisibleRepo], found: Vec<Issue>) -
 }
 
 fn render(view: &View, listing: &Listing, signed_in: bool) -> Markup {
-    let tab = |value: &str, label: String| {
+    let state_tab = |value: &str, label: String| {
         html! {
-            a class="twig-pr-filter" href=(view.href(value, 1))
-                aria-current=[(view.state == value).then_some("page")] {
+            a class="twig-pr-filter" href=(view.link(false, value, 1))
+                aria-current=[(!view.board && view.state == value).then_some("page")] {
+                (label)
+            }
+        }
+    };
+    let view_tab = |board: bool, label: &str| {
+        html! {
+            a class="twig-pr-filter" href=(view.link(board, view.state, 1))
+                aria-current=[(view.board == board).then_some("page")] {
                 (label)
             }
         }
@@ -391,17 +494,27 @@ fn render(view: &View, listing: &Listing, signed_in: bool) -> Markup {
         }
         div class="twig-stack" {
             div class="twig-pr-toolbar" {
-                nav class="twig-pr-filters" aria-label="Issue state" {
-                    (tab("open", format!("{} Open", listing.open)))
-                    (tab("closed", format!("{} Closed", listing.closed)))
-                    (tab("all", "All".to_string()))
+                nav class="twig-pr-filters" aria-label="Issue view" {
+                    (view_tab(false, "List"))
+                    (view_tab(true, "Board"))
+                }
+                @if !view.board {
+                    nav class="twig-pr-filters" aria-label="Issue state" {
+                        (state_tab("open", format!("{} Open", listing.open)))
+                        (state_tab("closed", format!("{} Closed", listing.closed)))
+                        (state_tab("all", "All".to_string()))
+                    }
                 }
                 @if signed_in {
                     a class="twig-btn twig-btn--primary" href="/issues/new" { "New issue" }
                 }
             }
             form class="twig-search twig-issue-filters" role="search" method="get" action="/issues" {
-                input type="hidden" name="state" value=(view.state);
+                @if view.board {
+                    input type="hidden" name="view" value="board";
+                } @else {
+                    input type="hidden" name="state" value=(view.state);
+                }
                 label class="twig-sr" for="issue-search" { "Search issues" }
                 input id="issue-search" class="twig-input" type="search" name="q" value=(view.q) placeholder="Search issues";
                 label class="twig-sr" for="issue-author" { "Author" }
@@ -410,32 +523,88 @@ fn render(view: &View, listing: &Listing, signed_in: bool) -> Markup {
                 input id="issue-assignee-filter" class="twig-input twig-input--mono twig-input--person" type="text" name="assignee" value=(view.assignee) placeholder="Assignee";
                 button type="submit" class="twig-btn" { "Filter" }
             }
-            @if listing.rows.is_empty() {
-                div class="twig-empty" {
-                    p class="twig-eyebrow" { "NO ISSUES" }
-                    p class="twig-empty-body" {
-                        "There are no issues in this view."
+            @match &listing.body {
+                Body::List { rows, has_more } => {
+                    @if rows.is_empty() {
+                        div class="twig-empty" {
+                            p class="twig-eyebrow" { "NO ISSUES" }
+                            p class="twig-empty-body" {
+                                "There are no issues in this view."
+                            }
+                        }
+                    } @else {
+                        section class="twig-panel twig-panel--flush" {
+                            div class="twig-panel-body" {
+                                @for row in rows {
+                                    (issue_row(row))
+                                }
+                            }
+                        }
+                    }
+                    @if view.page > 1 || *has_more {
+                        nav class="twig-cluster" aria-label="Issue pages" {
+                            @if view.page > 1 {
+                                a class="twig-btn twig-btn--quiet" href=(view.link(false, view.state, view.page - 1)) { "Newer" }
+                            }
+                            @if *has_more {
+                                a class="twig-btn twig-btn--quiet" href=(view.link(false, view.state, view.page + 1)) { "Older" }
+                            }
+                        }
                     }
                 }
-            } @else {
-                section class="twig-panel twig-panel--flush" {
-                    div class="twig-panel-body" {
-                        @for row in &listing.rows {
-                            (issue_row(row))
+                Body::Board(columns) => {
+                    (render_board(columns))
+                }
+            }
+        }
+    }
+}
+
+/// The board: one column per progress, then Closed. Each column shows its newest issues,
+/// and how many issues it holds in all.
+fn render_board(columns: &[BoardColumn]) -> Markup {
+    html! {
+        div class="twig-board" {
+            @for board_column in columns {
+                @let heading = format!("board-{}", board_column.column.key());
+                section class="twig-board-column" aria-labelledby=(heading) {
+                    header class="twig-board-head" {
+                        h2 class="twig-label" id=(heading) {
+                            (board_column.column.label())
+                            " "
+                            span class="twig-board-count" { (board_column.total) }
+                        }
+                    }
+                    @if board_column.rows.is_empty() {
+                        p class="twig-hint" { "No issues" }
+                    } @else {
+                        ul class="twig-board-cards" {
+                            @for row in &board_column.rows {
+                                li class="twig-board-card" { (board_card(row)) }
+                            }
+                        }
+                    }
+                    @if board_column.total > board_column.rows.len() as u64 {
+                        p class="twig-hint" {
+                            "Showing the newest " (board_column.rows.len()) " of " (board_column.total) "."
                         }
                     }
                 }
             }
-            @if view.page > 1 || listing.has_more {
-                nav class="twig-cluster" aria-label="Issue pages" {
-                    @if view.page > 1 {
-                        a class="twig-btn twig-btn--quiet" href=(view.href(view.state, view.page - 1)) { "Newer" }
-                    }
-                    @if listing.has_more {
-                        a class="twig-btn twig-btn--quiet" href=(view.href(view.state, view.page + 1)) { "Older" }
-                    }
-                }
-            }
+        }
+    }
+}
+
+/// One issue on the board: its title, and where it lives.
+fn board_card(row: &Row) -> Markup {
+    let issue = &row.issue;
+    let (namespace, repo, number) = (&row.namespace, &row.repo, issue.number);
+    html! {
+        a class="twig-board-card-title" href=(format!("/{namespace}/{repo}/issues/{number}")) {
+            (issue.title)
+        }
+        div class="twig-row-meta" {
+            (namespace) "/" (repo) " #" (number) " by " (row.author)
         }
     }
 }

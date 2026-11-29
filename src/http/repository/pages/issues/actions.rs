@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::{
     auth::TwigContext,
     config,
-    db::issues::{Issue, IssueState},
+    db::issues::{Issue, IssueProgress, IssueState},
     issues::{self, Actor, IssueChange, IssueError, RepoRef},
 };
 
@@ -227,6 +227,64 @@ pub async fn state_handler(
         &writer.permissions,
         IssueChange {
             state: Some(state),
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        Ok(_) => see_other(&location(&path.namespace, &path.repo, path.number)),
+        Err(error) => issue_error_response(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ProgressForm {
+    progress: String,
+}
+
+/// `POST /{namespace}/{repo}/issues/{number}/progress` with `progress` set to `todo`,
+/// `in_progress`, or `in_review`. Moves an open issue between the board's open columns.
+#[post("/{namespace}/{repo}/issues/{number:\\d+}/progress")]
+pub async fn progress_handler(
+    req: HttpRequest,
+    server: web::Data<config::Server>,
+    auth_state: web::Data<TwigContext>,
+    path: web::Path<IssuePath>,
+    form: web::Form<ProgressForm>,
+) -> HttpResponse {
+    let Some(progress) = IssueProgress::parse(form.progress.as_str()) else {
+        return issue_error_response(IssueError::Invalid(
+            "Unknown progress for an issue".to_string(),
+        ));
+    };
+    let (writer, issue) = match target(
+        &req,
+        &server,
+        &auth_state,
+        &path.namespace,
+        &path.repo,
+        path.number,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let actor = Actor {
+        user_id: &writer.user.id,
+    };
+    let scope = RepoRef {
+        repo_id: &writer.repo_id,
+        namespace: &path.namespace,
+    };
+    match issues::change(
+        auth_state.db(),
+        &scope,
+        &issue,
+        &actor,
+        &writer.permissions,
+        IssueChange {
+            progress: Some(progress),
             ..Default::default()
         },
     )

@@ -3,7 +3,7 @@ use super::repo_access_and_routes::init_private_repo;
 use super::support::*;
 use super::*;
 
-use crate::db::issues::{Issue, IssueEdit, IssueState, NewIssue};
+use crate::db::issues::{Issue, IssueEdit, IssueProgress, IssueState, NewIssue};
 use crate::git::bare::RepoHandle;
 
 /// Loads a page as the given session, or anonymously, and checks it answered 200.
@@ -277,4 +277,70 @@ async fn global_new_issue_picker_offers_only_repositories_the_viewer_may_open_is
     )
     .await;
     assert_eq!(outsider.status(), StatusCode::OK);
+}
+
+#[actix_web::test]
+async fn board_puts_each_issue_in_its_progress_column_and_the_switch_reaches_it() {
+    let root = format!("/tmp/test_twig_global_board_{}", uuid::Uuid::new_v4());
+    let (app, db) = create_test_service_with_db_in(&root).await;
+    let (owner, _, _) = seed_owner_repo(&db, &root).await;
+    let tooling = repo_id_of(&root, "pr-team", "tooling");
+    open_issue(&db, &tooling, "Planned work", &owner.id).await;
+    let doing = open_issue(&db, &tooling, "Doing work", &owner.id).await;
+    db.edit_issue(
+        &doing.id,
+        &IssueEdit {
+            progress: Some(IssueProgress::InProgress),
+            ..Default::default()
+        },
+        "2026-11-23T10:00:00Z",
+    )
+    .await
+    .expect("start issue");
+    let finished = open_issue(&db, &tooling, "Finished work", &owner.id).await;
+    db.edit_issue(
+        &finished.id,
+        &IssueEdit {
+            state: Some(IssueState::Closed),
+            ..Default::default()
+        },
+        "2026-11-23T10:00:00Z",
+    )
+    .await
+    .expect("close issue");
+
+    let board = page_as(&app, "/issues?view=board", None).await;
+    let columns: Vec<&str> = board.split("class=\"twig-board-column\"").skip(1).collect();
+    assert_eq!(columns.len(), 4, "todo, in progress, in review, closed");
+    assert!(columns[0].contains("Planned work"));
+    assert!(!columns[0].contains("Doing work"));
+    assert!(columns[1].contains("Doing work"));
+    assert!(columns[2].contains("No issues"), "nothing is in review");
+    assert!(
+        columns[3].contains("Finished work"),
+        "closed issues sit in Closed"
+    );
+    assert!(
+        !board.contains("aria-label=\"Issue state\""),
+        "the board has no state tabs"
+    );
+
+    let filtered = page_as(&app, "/issues?view=board&q=doing", None).await;
+    assert!(filtered.contains("Doing work"));
+    assert!(
+        !filtered.contains("Planned work"),
+        "search narrows the board"
+    );
+
+    let list = page_as(&app, "/issues", None).await;
+    assert!(
+        list.contains("href=\"/issues?view=board\""),
+        "the list links to the board"
+    );
+    assert!(list.contains("aria-label=\"Issue state\""));
+    assert!(list.contains("Planned work"));
+    assert!(
+        board.contains("href=\"/issues?state=open\""),
+        "the board links back to the list"
+    );
 }

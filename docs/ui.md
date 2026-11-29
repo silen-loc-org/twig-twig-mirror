@@ -61,6 +61,10 @@ reached from the **Issues** link in the masthead.
   repositories you can read. The search box and the author and assignee boxes
   match as they do on a repository's Issues tab.
 - Fifty issues per page, with **Newer** and **Older** links.
+- **List** and **Board** switch the view. The board shows every state as four
+  columns (**Todo**, **In progress**, **In review**, **Closed**), each with its
+  newest fifty issues and its total. It keeps the search and author and assignee
+  boxes, and drops the state tabs.
 
 ### Namespace (`/{namespace}`)
 

@@ -177,6 +177,11 @@ struct ActionForm<'a> {
     action: &'a str,
 }
 
+#[derive(serde::Serialize)]
+struct ProgressFormBody<'a> {
+    progress: &'a str,
+}
+
 #[actix_web::test]
 async fn comment_close_and_reopen_from_the_issue_page() {
     let root = format!(
@@ -543,4 +548,112 @@ async fn issue_list_searches_and_filters_by_people() {
 struct IssueFormWithBody<'a> {
     title: &'a str,
     body: &'a str,
+}
+
+#[actix_web::test]
+async fn progress_is_set_from_the_issue_page_and_starts_over_on_reopen() {
+    let root = format!("/tmp/test_twig_issues_progress_{}", uuid::Uuid::new_v4());
+    let (app, db) = create_test_service_with_db_in(&root).await;
+    let (user, namespace, repo) = seed_owner_repo(&db, &root).await;
+    let auth_state = auth::TwigContext::new(db.clone(), "secure".to_string());
+    let session = auth_state
+        .create_session(user.id.clone())
+        .await
+        .expect("session");
+    let cookie = || actix_web::cookie::Cookie::new("session", session.clone());
+    let page = format!("/{namespace}/{repo}/issues/1");
+
+    let opened = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&format!("/{namespace}/{repo}/issues/new"))
+            .cookie(cookie())
+            .set_form(IssueForm {
+                title: "Plan the release",
+                body: "",
+            })
+            .to_request(),
+    )
+    .await;
+    assert_eq!(opened.status(), StatusCode::SEE_OTHER);
+    let fresh = signed_in_body(&app, &page, &session).await;
+    assert!(
+        fresh.contains("value=\"todo\" selected"),
+        "a new issue is at todo"
+    );
+
+    let unknown = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&format!("{page}/progress"))
+            .cookie(cookie())
+            .set_form(ProgressFormBody { progress: "done" })
+            .to_request(),
+    )
+    .await;
+    assert_eq!(unknown.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let moved = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&format!("{page}/progress"))
+            .cookie(cookie())
+            .set_form(ProgressFormBody {
+                progress: "in_review",
+            })
+            .to_request(),
+    )
+    .await;
+    assert_eq!(moved.status(), StatusCode::SEE_OTHER);
+    let after_move = signed_in_body(&app, &page, &session).await;
+    assert!(after_move.contains("value=\"in_review\" selected"));
+
+    let closed = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&format!("{page}/state"))
+            .cookie(cookie())
+            .set_form(ActionForm { action: "close" })
+            .to_request(),
+    )
+    .await;
+    assert_eq!(closed.status(), StatusCode::SEE_OTHER);
+    let after_close = signed_in_body(&app, &page, &session).await;
+    assert!(
+        !after_close.contains("Set progress"),
+        "a closed issue has no progress to set"
+    );
+
+    let refused = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&format!("{page}/progress"))
+            .cookie(cookie())
+            .set_form(ProgressFormBody {
+                progress: "in_progress",
+            })
+            .to_request(),
+    )
+    .await;
+    assert_eq!(
+        refused.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "progress cannot be set on a closed issue"
+    );
+
+    let reopened = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&format!("{page}/state"))
+            .cookie(cookie())
+            .set_form(ActionForm { action: "reopen" })
+            .to_request(),
+    )
+    .await;
+    assert_eq!(reopened.status(), StatusCode::SEE_OTHER);
+    let after_reopen = signed_in_body(&app, &page, &session).await;
+    assert!(
+        after_reopen.contains("value=\"todo\" selected"),
+        "reopening starts at todo"
+    );
 }

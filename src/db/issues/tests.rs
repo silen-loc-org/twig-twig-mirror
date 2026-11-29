@@ -427,3 +427,191 @@ async fn list_across_repos_reads_only_the_given_repositories_newest_first() {
     assert!(!more);
     let _ = std::fs::remove_file(path);
 }
+
+#[tokio::test]
+async fn progress_moves_an_open_issue_and_naming_open_again_keeps_it() {
+    let (db, path) = database().await;
+    let issue = db
+        .create_issue(new_issue("repo-a", "Crash", ""))
+        .await
+        .unwrap();
+    assert_eq!(
+        issue.progress,
+        IssueProgress::Todo,
+        "a new issue starts at todo"
+    );
+
+    db.edit_issue(
+        &issue.id,
+        &IssueEdit {
+            progress: Some(IssueProgress::InReview),
+            ..Default::default()
+        },
+        "2026-11-23T10:00:00Z",
+    )
+    .await
+    .unwrap();
+    let moved = db.get_issue_by_id(&issue.id).await.unwrap().unwrap();
+    assert_eq!(moved.progress, IssueProgress::InReview);
+    assert_eq!(moved.state, IssueState::Open);
+
+    // A GitHub client's PATCH can name `open` for an issue that is open already.
+    db.edit_issue(
+        &issue.id,
+        &IssueEdit {
+            title: Some("Crash on start".to_string()),
+            state: Some(IssueState::Open),
+            ..Default::default()
+        },
+        "2026-11-23T11:00:00Z",
+    )
+    .await
+    .unwrap();
+    let renamed = db.get_issue_by_id(&issue.id).await.unwrap().unwrap();
+    assert_eq!(renamed.title, "Crash on start");
+    assert_eq!(renamed.progress, IssueProgress::InReview);
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn reopening_starts_the_issue_again_at_todo() {
+    let (db, path) = database().await;
+    let issue = db
+        .create_issue(new_issue("repo-a", "Crash", ""))
+        .await
+        .unwrap();
+    db.edit_issue(
+        &issue.id,
+        &IssueEdit {
+            progress: Some(IssueProgress::InProgress),
+            ..Default::default()
+        },
+        "2026-11-23T10:00:00Z",
+    )
+    .await
+    .unwrap();
+    db.edit_issue(
+        &issue.id,
+        &IssueEdit {
+            state: Some(IssueState::Closed),
+            ..Default::default()
+        },
+        "2026-11-23T11:00:00Z",
+    )
+    .await
+    .unwrap();
+    let closed = db.get_issue_by_id(&issue.id).await.unwrap().unwrap();
+    assert_eq!(closed.state, IssueState::Closed);
+
+    db.edit_issue(
+        &issue.id,
+        &IssueEdit {
+            state: Some(IssueState::Open),
+            ..Default::default()
+        },
+        "2026-11-23T12:00:00Z",
+    )
+    .await
+    .unwrap();
+    let reopened = db.get_issue_by_id(&issue.id).await.unwrap().unwrap();
+    assert_eq!(reopened.state, IssueState::Open);
+    assert_eq!(reopened.progress, IssueProgress::Todo);
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn board_filters_pick_open_issues_by_progress_and_closed_issues_by_state() {
+    let (db, path) = database().await;
+    db.create_issue(new_issue("repo-a", "Planned", ""))
+        .await
+        .unwrap();
+    let doing = db
+        .create_issue(new_issue("repo-a", "Doing", ""))
+        .await
+        .unwrap();
+    db.edit_issue(
+        &doing.id,
+        &IssueEdit {
+            progress: Some(IssueProgress::InProgress),
+            ..Default::default()
+        },
+        "2026-11-23T10:00:00Z",
+    )
+    .await
+    .unwrap();
+    let done = db
+        .create_issue(new_issue("repo-a", "Done", ""))
+        .await
+        .unwrap();
+    db.edit_issue(
+        &done.id,
+        &IssueEdit {
+            progress: Some(IssueProgress::InReview),
+            ..Default::default()
+        },
+        "2026-11-23T10:00:00Z",
+    )
+    .await
+    .unwrap();
+    db.edit_issue(
+        &done.id,
+        &IssueEdit {
+            state: Some(IssueState::Closed),
+            ..Default::default()
+        },
+        "2026-11-23T11:00:00Z",
+    )
+    .await
+    .unwrap();
+
+    let repos = vec!["repo-a".to_string()];
+    let filter = |state: Option<IssueState>, progress: Option<IssueProgress>| IssueFilter {
+        state,
+        progress,
+        limit: 50,
+        ..Default::default()
+    };
+    let titles = |found: Vec<Issue>| {
+        found
+            .into_iter()
+            .map(|issue| issue.title)
+            .collect::<Vec<_>>()
+    };
+    let todo = Some(IssueProgress::Todo);
+    let in_progress = Some(IssueProgress::InProgress);
+    let in_review = Some(IssueProgress::InReview);
+    let open = Some(IssueState::Open);
+    let closed_state = Some(IssueState::Closed);
+
+    let (found, _) = db
+        .list_issues_in_repos(&repos, &filter(open, todo))
+        .await
+        .unwrap();
+    assert_eq!(titles(found), vec!["Planned"]);
+    let (found, _) = db
+        .list_issues_in_repos(&repos, &filter(open, in_progress))
+        .await
+        .unwrap();
+    assert_eq!(titles(found), vec!["Doing"]);
+    // A closed issue leaves its open column, whatever progress it had.
+    let (found, _) = db
+        .list_issues_in_repos(&repos, &filter(open, in_review))
+        .await
+        .unwrap();
+    assert_eq!(titles(found), Vec::<String>::new());
+    let (found, _) = db
+        .list_issues_in_repos(&repos, &filter(closed_state, None))
+        .await
+        .unwrap();
+    assert_eq!(titles(found), vec!["Done"]);
+    assert_eq!(
+        db.count_issues_in_repos(&repos, &filter(closed_state, None))
+            .await
+            .unwrap(),
+        1
+    );
+
+    let _ = std::fs::remove_file(path);
+}

@@ -85,7 +85,7 @@ pub use issues::{
     create_issue_handler, delete_comment_handler as issue_delete_comment_handler,
     edit_comment_handler as issue_edit_comment_handler, edit_handler as issue_edit_handler,
     issue_page_handler, issues_tab_handler, new_issue_page_handler,
-    state_handler as issue_state_handler,
+    progress_handler as issue_progress_handler, state_handler as issue_state_handler,
 };
 pub use markdown::markdown_handler;
 #[cfg(test)]

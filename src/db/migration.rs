@@ -408,6 +408,12 @@ const MIGRATIONS: &[Migration] = &[
         sql: r"CREATE INDEX IF NOT EXISTS idx_issue_comments_issue
             ON issue_comments(issue_id, created_at);",
     },
+    // Board progress of an open issue. Existing issues start at `todo`. `state` stays the
+    // only open/closed field, so the GitHub-compatible API is unchanged.
+    Migration {
+        name: "add_progress_to_issues",
+        sql: "ALTER TABLE issues ADD COLUMN progress TEXT NOT NULL DEFAULT 'todo';",
+    },
 ];
 
 async fn prepare_migrations(conn: &crate::db::sqlite::Connection) -> Result<Vec<String>, String> {
