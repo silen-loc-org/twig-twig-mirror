@@ -23,6 +23,11 @@ struct AccountResponse {
 }
 
 #[derive(Deserialize)]
+struct OrganizationResponse {
+    login: String,
+}
+
+#[derive(Deserialize)]
 struct SecretsResponse {
     secrets: Vec<SecretResponse>,
 }
@@ -86,9 +91,37 @@ impl GitHubApi {
         Ok(account.login)
     }
 
-    /// Makes sure `owner/name` exists as a public repository. An existing repository is
-    /// left as it is, so a repository made private on GitHub stays private.
-    pub async fn ensure_repo(&self, token: &str, owner: &str, name: &str) -> Result<(), String> {
+    /// The organizations the token's account belongs to, as GitHub lists them. The first
+    /// page only, which is GitHub's maximum of 100.
+    pub async fn list_organizations(&self, token: &str) -> Result<Vec<String>, String> {
+        let response = self
+            .request(Method::GET, "user/orgs?per_page=100", token)?
+            .send()
+            .await
+            .map_err(|error| format!("Could not reach GitHub: {error}"))?;
+        let response = expect_success(response).await?;
+        let organizations: Vec<OrganizationResponse> = response
+            .json()
+            .await
+            .map_err(|error| format!("GitHub returned unreadable organizations: {error}"))?;
+        Ok(organizations
+            .into_iter()
+            .map(|organization| organization.login)
+            .filter(|login| is_github_name(login))
+            .collect())
+    }
+
+    /// Makes sure `owner/name` exists as a public repository. `account` is the token's own
+    /// account: a repository under it is created for the user, and one under any other
+    /// owner is created for that organization. An existing repository is left as it is,
+    /// so a repository made private on GitHub stays private.
+    pub async fn ensure_repo(
+        &self,
+        token: &str,
+        owner: &str,
+        account: &str,
+        name: &str,
+    ) -> Result<(), String> {
         let existing = self
             .request(Method::GET, &format!("repos/{owner}/{name}"), token)?
             .send()
@@ -100,8 +133,13 @@ impl GitHubApi {
             _ => return Err(describe(existing).await),
         }
 
+        let create_path = if owner.eq_ignore_ascii_case(account) {
+            "user/repos".to_string()
+        } else {
+            format!("orgs/{owner}/repos")
+        };
         let created = self
-            .request(Method::POST, "user/repos", token)?
+            .request(Method::POST, &create_path, token)?
             .json(&serde_json::json!({
                 "name": name,
                 "private": false,
@@ -221,6 +259,21 @@ impl GitHubApi {
             return Err("No secret of that name is set on the mirror.".to_string());
         }
         expect_success(response).await.map(drop)
+    }
+
+    /// Deletes `owner/name`. Returns `false` when GitHub has no such repository, which
+    /// means there is no mirror to delete.
+    pub async fn delete_repo(&self, token: &str, owner: &str, name: &str) -> Result<bool, String> {
+        let response = self
+            .request(Method::DELETE, &format!("repos/{owner}/{name}"), token)?
+            .send()
+            .await
+            .map_err(|error| format!("Could not reach GitHub: {error}"))?;
+        match response.status() {
+            StatusCode::NOT_FOUND => Ok(false),
+            status if status.is_success() => Ok(true),
+            _ => Err(describe(response).await),
+        }
     }
 
     fn request(&self, method: Method, path: &str, token: &str) -> Result<RequestBuilder, String> {
