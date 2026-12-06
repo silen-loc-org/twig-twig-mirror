@@ -9,6 +9,7 @@ use crate::auth::{
 use crate::ci;
 use crate::config;
 use crate::git::repo::bare_init;
+use crate::github_mirror;
 use crate::http::body::{BodyClass, BodyReadError, BoundedBody, RequestBodyLimits};
 pub mod bare;
 pub mod repo;
@@ -91,6 +92,10 @@ pub async fn git_handler(
     } else {
         Vec::new()
     };
+    // Any ref command counts, including a deletion, so the GitHub mirror also drops
+    // what the push removed.
+    let updates_refs = matches!(kind, twig_git::backend::GitRequestKind::Push)
+        && !ref_commands(&body.bytes).is_empty();
 
     if is_write_request(&kind) {
         let Some(authenticated_user) = authenticated_user.as_ref() else {
@@ -158,10 +163,23 @@ pub async fn git_handler(
         ci::queue_after_push(
             server.clone(),
             auth_state.db().clone(),
-            queued_namespace,
+            queued_namespace.clone(),
             clean_repo.clone(),
             user_id,
             pushed,
+        );
+    }
+
+    // Mirrored after the push is accepted. The mirror reads the repository itself, and
+    // skips it when it is private or no token is saved.
+    if let Ok(Ok(_)) = &result
+        && updates_refs
+    {
+        github_mirror::queue_after_push(
+            server.clone(),
+            auth_state.db().clone(),
+            queued_namespace,
+            clean_repo,
         );
     }
 

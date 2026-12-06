@@ -424,6 +424,16 @@ pub(super) async fn start_network_git_server_with_ci(
         true,
     )
     .with_ci(ci);
+    start_network_git_server_for_config(config, request_body_limits).await
+}
+
+/// Serves Git over HTTP on an ephemeral port, using `config` as given. Its database
+/// is `config.db_path()`.
+pub(super) async fn start_network_git_server_for_config(
+    config: config::Server,
+    request_body_limits: crate::http::body::RequestBodyLimits,
+) -> NetworkGitServer {
+    let database_path = std::path::PathBuf::from(config.db_path());
     let db = crate::db::Database::new(config.db_path());
     db.init_tables().await.expect("initialize test database");
     let auth_state = web::Data::new(crate::auth::TwigContext::new(

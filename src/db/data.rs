@@ -26,7 +26,10 @@ impl Database {
 
         let mut names = Vec::new();
         while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
-            names.push(row.get(0).map_err(|e| e.to_string())?);
+            let name: String = row.get(0).map_err(|e| e.to_string())?;
+            if !crate::db::github_mirror::HIDDEN_TABLES.contains(&name.as_str()) {
+                names.push(name);
+            }
         }
         Ok(names)
     }
