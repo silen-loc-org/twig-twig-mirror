@@ -31,6 +31,9 @@ pub use api::{GitHubApi, SecretSummary};
 pub const MIRROR_SUFFIX: &str = "-mirror";
 /// GitHub's limit on repository names.
 const GITHUB_NAME_LIMIT: usize = 100;
+/// Sent when an owner name is not one GitHub accepts.
+const OWNER_NAME_MESSAGE: &str =
+    "Choose an account or organization name of letters, digits, hyphens, underscores and dots.";
 /// Sent when a mirror is managed before a token is saved.
 const NO_TOKEN_MESSAGE: &str = "Save a GitHub token on the GitHub page before managing mirrors.";
 
@@ -249,7 +252,7 @@ pub async fn set_mirror_owner(
     owner: &str,
 ) -> Result<String, String> {
     if !is_github_name(owner) {
-        return Err("Choose an account or organization name of letters, digits, hyphens, underscores and dots.".to_string());
+        return Err(OWNER_NAME_MESSAGE.to_string());
     }
     let settings = token_settings(db).await?;
     let repo_id = repo_id_of(project_root, namespace, repo).await?;
@@ -267,6 +270,42 @@ pub async fn set_mirror_owner(
         owner.as_deref().unwrap_or(&settings.login)
     );
     Ok(owner.unwrap_or(settings.login))
+}
+
+/// Chooses the owner of every public repository's mirror at once. Mirrors that are off
+/// keep the owner for when they are turned on. Mirrors already on the previous owner are
+/// not deleted. Returns the owner, and how many repositories were set.
+///
+/// # Errors
+///
+/// Returns an error when the owner name is not one GitHub accepts, or no token is saved.
+pub async fn set_owner_on_all_mirrors(
+    db: &Database,
+    project_root: &str,
+    owner: &str,
+) -> Result<(String, usize), String> {
+    if !is_github_name(owner) {
+        return Err(OWNER_NAME_MESSAGE.to_string());
+    }
+    let settings = token_settings(db).await?;
+    let chosen = if owner.eq_ignore_ascii_case(&settings.login) {
+        None
+    } else {
+        Some(owner.to_string())
+    };
+    let repos = public_repositories(db, project_root).await?;
+    for repo in &repos {
+        let mut saved = db.github_mirror_repo_settings(&repo.repo_id).await?;
+        saved.owner.clone_from(&chosen);
+        db.save_github_mirror_repo_settings(&repo.repo_id, &saved)
+            .await?;
+    }
+    log::info!(
+        "GitHub mirror owner set to {} on {} repositories",
+        chosen.as_deref().unwrap_or(&settings.login),
+        repos.len()
+    );
+    Ok((chosen.unwrap_or(settings.login), repos.len()))
 }
 
 /// Turns a repository's mirror on again, after it was removed. The mirror is created on

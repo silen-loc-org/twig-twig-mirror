@@ -1272,7 +1272,8 @@ async fn the_github_page_is_one_page_in_order_and_manages_mirrors_for_the_admin_
     let steps = [
         "1. GitHub account",
         "2. Repositories",
-        "4. Secrets on every mirror",
+        "4. Owner of every mirror",
+        "5. Secrets on every mirror",
     ];
     let positions: Vec<usize> = steps
         .iter()
@@ -1302,7 +1303,7 @@ async fn the_github_page_is_one_page_in_order_and_manages_mirrors_for_the_admin_
         .find("3. Mirror of acme/site")
         .expect("step 3 is shown");
     assert!(body.find("2. Repositories").unwrap() < chosen);
-    assert!(chosen < body.find("4. Secrets on every mirror").unwrap());
+    assert!(chosen < body.find("4. Owner of every mirror").unwrap());
     assert!(body.contains("octo/acme-site-mirror"), "{body}");
 
     let (status, body) = send(
@@ -1508,6 +1509,55 @@ async fn the_github_page_is_one_page_in_order_and_manages_mirrors_for_the_admin_
     );
     assert!(body.contains("acme/docs"), "{body}");
     assert!(!body.contains("abc"), "{body}");
+
+    // One owner for every mirror: each public repository moves there, and is mirrored now.
+    let (status, _) = send(
+        &app,
+        form_request(
+            "/manage/github/owner",
+            Some(&ordinary_session),
+            "owner=widgets",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = send(
+        &app,
+        form_request(
+            "/manage/github/owner",
+            Some(&admin_session),
+            "owner=widgets",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("Owner set to widgets on 2 public repositories"),
+        "{body}"
+    );
+    for _ in 0..200 {
+        if github_root
+            .join("widgets")
+            .join("acme-docs-mirror.git")
+            .is_dir()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        github_root
+            .join("widgets")
+            .join("acme-docs-mirror.git")
+            .is_dir()
+    );
+    assert!(
+        github_root
+            .join("octo")
+            .join("acme-site-mirror.git")
+            .is_dir(),
+        "mirrors on the previous owner are not deleted"
+    );
 
     // The old Mirrors addresses lead to this page.
     let response = test::call_service(

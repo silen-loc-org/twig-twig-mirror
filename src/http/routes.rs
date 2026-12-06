@@ -67,6 +67,7 @@ fn configure_tree_routes(cfg: &mut web::ServiceConfig) {
         .service(tree::pages::save_github_mirror_token)
         .service(tree::pages::mirror_all_github_repos)
         .service(tree::pages::remove_github_mirror_token)
+        .service(tree::pages::set_github_mirror_owner_on_all)
         .service(tree::pages::set_github_mirror_secret_on_all)
         .service(tree::pages::set_github_repo_owner)
         .service(tree::pages::remove_github_repo_mirror)

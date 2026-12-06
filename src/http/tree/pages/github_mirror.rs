@@ -15,11 +15,11 @@ use serde::Deserialize;
 use crate::auth::TwigContext;
 use crate::config;
 use crate::db::github_mirror::MirrorRepoStatus;
-use crate::github_mirror::{self, MirrorSecretResult, PublicRepo};
+use crate::github_mirror::{self, MirrorSecretResult, OwnerChoices, PublicRepo};
 use crate::http::view::{render_error, render_layout, render_success};
 
 use super::data::require_admin;
-use super::github_mirror_repo::{SecretForm, selected_section};
+use super::github_mirror_repo::{OwnerForm, SecretForm, owner_options, selected_section};
 use super::render_tree_hub;
 
 /// Repositories shown on one page of step 2.
@@ -89,11 +89,22 @@ struct RepoList {
     selected: String,
 }
 
+/// The result of setting the owner of every mirror, shown in step 4.
+enum AllOwnerNotice {
+    Set { owner: String, changed: usize },
+    Failed(String),
+}
+
 struct AllState {
     /// Public repositories whose mirror is on, which a secret would be set on.
     mirrors_on: usize,
+    /// Every public repository, which an owner change applies to.
+    public_count: usize,
     has_token: bool,
+    /// The owners to choose from, when a token is saved.
+    owners: Option<OwnerChoices>,
     notice: Option<AllNotice>,
+    owner_notice: Option<AllOwnerNotice>,
 }
 
 #[get("/manage/github")]
@@ -126,6 +137,7 @@ pub async fn github_mirror_page(
         (render_account(&account))
         (render_repositories(&list))
         (selected)
+        (render_all_owner(&all))
         (render_all(&all))
     };
     HttpResponse::Ok()
@@ -378,19 +390,68 @@ async fn load_all(
     let db = auth_state.db();
     let has_token = load_account(auth_state, None).await?.login.is_some();
     let mut mirrors_on = 0;
+    let mut public_count = 0;
+    let mut owners = None;
     if has_token {
         let repos = github_mirror::public_repositories(db, server.project_root()).await?;
+        public_count = repos.len();
         for repo in repos {
             if db.github_mirror_repo_settings(&repo.repo_id).await?.enabled {
                 mirrors_on += 1;
             }
         }
+        owners = match github_mirror::owner_choices(server.github(), db).await {
+            Ok(choices) => Some(choices),
+            Err(error) => {
+                log::error!("Failed to list GitHub mirror owners: {error}");
+                None
+            }
+        };
     }
     Ok(AllState {
         mirrors_on,
+        public_count,
         has_token,
+        owners,
         notice,
+        owner_notice: None,
     })
+}
+
+/// Sets the owner of every public repository's mirror, then mirrors them to it. Mirrors
+/// already on the previous owner are left in place.
+#[post("/manage/github/owner")]
+pub async fn set_github_mirror_owner_on_all(
+    req: HttpRequest,
+    server: web::Data<config::Server>,
+    auth_state: web::Data<TwigContext>,
+    form: web::Form<OwnerForm>,
+) -> HttpResponse {
+    if let Err(response) = require_admin(&req, &server, &auth_state).await {
+        return response;
+    }
+    let db = auth_state.db();
+    let owner_notice =
+        match github_mirror::set_owner_on_all_mirrors(db, server.project_root(), form.owner.trim())
+            .await
+        {
+            Ok((owner, changed)) => {
+                match github_mirror::queue_all(server.clone(), db.clone()).await {
+                    Ok(_) => AllOwnerNotice::Set { owner, changed },
+                    Err(error) => AllOwnerNotice::Failed(error),
+                }
+            }
+            Err(error) => AllOwnerNotice::Failed(error),
+        };
+    match load_all(&server, &auth_state, None).await {
+        Ok(mut state) => {
+            state.owner_notice = Some(owner_notice);
+            HttpResponse::Ok()
+                .content_type("text/html")
+                .body(render_all_owner(&state).into_string())
+        }
+        Err(error) => internal(&error),
+    }
 }
 
 /// The address of the page for a search, a page of results and a chosen repository.
@@ -625,11 +686,71 @@ fn result_text(row: &RepoRow) -> maud::Markup {
     }
 }
 
+fn render_all_owner(state: &AllState) -> maud::Markup {
+    maud::html! {
+        section id="github-all-owner" class="twig-panel" aria-labelledby="github-all-owner-heading" {
+            header class="twig-panel-head" {
+                h1 class="twig-eyebrow" id="github-all-owner-heading" { "4. Owner of every mirror" }
+                p class="twig-row-meta" {
+                    "Moves every public repository to one owner: its mirror is pushed there now, and the "
+                    "next push uses it. Mirrors already on another owner are not deleted. Remove them in "
+                    "step 3 when they are no longer wanted."
+                }
+            }
+            div class="twig-panel-body twig-stack" {
+                @if let Some(notice) = &state.owner_notice {
+                    (render_all_owner_notice(notice))
+                }
+                @if !state.has_token {
+                    p class="twig-body-sm twig-ink-secondary" {
+                        "Save a GitHub token in step 1 first."
+                    }
+                } @else if let Some(choices) = &state.owners {
+                    form
+                        class="twig-form"
+                        hx-post="/manage/github/owner"
+                        hx-target="#github-all-owner"
+                        hx-swap="outerHTML"
+                        hx-confirm=(format!(
+                            "Set the owner of all {} public repositories to the chosen owner and mirror them there now?",
+                            state.public_count
+                        ))
+                    {
+                        div class="twig-field" {
+                            label class="twig-label" for="all-owner" { "Owner" }
+                            select class="twig-input" name="owner" id="all-owner" {
+                                @for option in owner_options(choices, &choices.account) {
+                                    option value=(option) { (option) }
+                                }
+                            }
+                        }
+                        @if let Some(error) = &choices.organizations_error {
+                            p class="twig-body-sm twig-ink-secondary" { "The organizations could not be listed: " (error) }
+                        }
+                        div class="twig-form-actions" {
+                            button class="twig-btn twig-btn--primary" type="submit" { "Set owner on all mirrors" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_all_owner_notice(notice: &AllOwnerNotice) -> maud::Markup {
+    match notice {
+        AllOwnerNotice::Set { owner, changed } => render_success(&format!(
+            "Owner set to {owner} on {changed} public repositories. Their mirrors are running in the background, and mirrors that are off stay off until turned on. Mirrors on the previous owners were not deleted."
+        )),
+        AllOwnerNotice::Failed(error) => render_error(error),
+    }
+}
+
 fn render_all(state: &AllState) -> maud::Markup {
     maud::html! {
         section id="github-all-secrets" class="twig-panel" aria-labelledby="github-all-secrets-heading" {
             header class="twig-panel-head" {
-                h1 class="twig-eyebrow" id="github-all-secrets-heading" { "4. Secrets on every mirror" }
+                h1 class="twig-eyebrow" id="github-all-secrets-heading" { "5. Secrets on every mirror" }
                 p class="twig-row-meta" {
                     "Sets one secret on the mirror of every public repository whose mirror is on. Each "
                     "value is sealed to that mirror's own key and is never shown again."

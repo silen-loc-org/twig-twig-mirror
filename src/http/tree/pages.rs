@@ -31,7 +31,7 @@ pub use data::{data_page, data_rows};
 pub use github_mirror::{
     github_mirror_page, github_mirror_repo_redirect, github_mirrors_redirect,
     mirror_all_github_repos, remove_github_mirror_token, save_github_mirror_token,
-    set_github_mirror_secret_on_all,
+    set_github_mirror_owner_on_all, set_github_mirror_secret_on_all,
 };
 pub use github_mirror_repo::{
     delete_github_repo_secret, remove_github_repo_mirror, set_github_repo_owner,
