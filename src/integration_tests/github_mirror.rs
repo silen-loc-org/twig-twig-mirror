@@ -16,7 +16,9 @@ use super::repo_access_and_routes::init_private_repo;
 use super::repo_git_http::start_network_git_server_for_config;
 use crate::config::GithubEndpoints;
 use crate::github_mirror::{
-    Outcome, delete_mirror_secret, list_mirror_secrets, mirror_repo, queue_all, set_mirror_secret,
+    Outcome, delete_mirror_secret, list_mirror_secrets, mirror_repo, owner_choices, queue_all,
+    remove_mirror, repo_id_of, set_mirror_owner, set_mirror_secret, set_secret_on_all_mirrors,
+    turn_on_mirror,
 };
 
 /// Stands in for the parts of the GitHub REST API the mirror uses. Repositories live
@@ -93,12 +95,46 @@ async fn fake_get_repo(
     }
 }
 
-async fn fake_create_repo(
+/// The organization the fake lists for the token, and the only one it lets mirrors go to.
+const FAKE_ORGANIZATION: &str = "widgets";
+
+async fn fake_list_organizations(req: HttpRequest, github: web::Data<FakeGithub>) -> HttpResponse {
+    if !is_authorized(&req, &github.token) {
+        return HttpResponse::Unauthorized().json(json!({"message": "Bad credentials"}));
+    }
+    HttpResponse::Ok().json(json!([{"login": FAKE_ORGANIZATION}]))
+}
+
+/// `POST /user/repos`: a repository under the token's account, which is `octo`.
+async fn fake_create_user_repo(
     req: HttpRequest,
     github: web::Data<FakeGithub>,
     body: web::Json<serde_json::Value>,
 ) -> HttpResponse {
-    if !is_authorized(&req, &github.token) {
+    create_repo_under(&req, &github, "octo", &body)
+}
+
+/// `POST /orgs/{org}/repos`: a repository under an organization the token can use.
+async fn fake_create_org_repo(
+    req: HttpRequest,
+    github: web::Data<FakeGithub>,
+    path: web::Path<String>,
+    body: web::Json<serde_json::Value>,
+) -> HttpResponse {
+    let org = path.into_inner();
+    if org != FAKE_ORGANIZATION {
+        return HttpResponse::NotFound().json(json!({"message": "Not Found"}));
+    }
+    create_repo_under(&req, &github, &org, &body)
+}
+
+fn create_repo_under(
+    req: &HttpRequest,
+    github: &FakeGithub,
+    owner: &str,
+    body: &serde_json::Value,
+) -> HttpResponse {
+    if !is_authorized(req, &github.token) {
         return HttpResponse::Unauthorized().json(json!({"message": "Bad credentials"}));
     }
     let name = body["name"].as_str().unwrap_or_default().to_string();
@@ -106,7 +142,7 @@ async fn fake_create_repo(
         return HttpResponse::UnprocessableEntity()
             .json(json!({"message": "mirrors must be public"}));
     }
-    let directory = github.root.join("octo").join(format!("{name}.git"));
+    let directory = github.root.join(owner).join(format!("{name}.git"));
     std::fs::create_dir_all(&directory).unwrap();
     let status = Command::new("git")
         .args(["init", "--bare", "--quiet"])
@@ -115,6 +151,24 @@ async fn fake_create_repo(
         .unwrap();
     assert!(status.success(), "fake GitHub could not create {name}");
     HttpResponse::Created().json(json!({"name": name}))
+}
+
+/// `DELETE /repos/{owner}/{name}`: removes the repository, or says there is none.
+async fn fake_delete_repo(
+    req: HttpRequest,
+    github: web::Data<FakeGithub>,
+    path: web::Path<(String, String)>,
+) -> HttpResponse {
+    if !is_authorized(&req, &github.token) {
+        return HttpResponse::Unauthorized().json(json!({"message": "Bad credentials"}));
+    }
+    let (owner, name) = path.into_inner();
+    let directory = github.root.join(&owner).join(format!("{name}.git"));
+    if !directory.is_dir() {
+        return HttpResponse::NotFound().json(json!({"message": "Not Found"}));
+    }
+    std::fs::remove_dir_all(&directory).unwrap();
+    HttpResponse::NoContent().finish()
 }
 
 fn repo_exists(github: &FakeGithub, owner: &str, name: &str) -> bool {
@@ -236,8 +290,14 @@ async fn start_fake_github_with_secrets(root: PathBuf, token: &str) -> (String, 
         App::new()
             .app_data(web::Data::new(state.clone()))
             .route("/user", web::get().to(fake_account))
-            .route("/repos/{owner}/{name}", web::get().to(fake_get_repo))
-            .route("/user/repos", web::post().to(fake_create_repo))
+            .route("/user/orgs", web::get().to(fake_list_organizations))
+            .service(
+                web::resource("/repos/{owner}/{name}")
+                    .route(web::get().to(fake_get_repo))
+                    .route(web::delete().to(fake_delete_repo)),
+            )
+            .route("/user/repos", web::post().to(fake_create_user_repo))
+            .route("/orgs/{org}/repos", web::post().to(fake_create_org_repo))
             .route(
                 "/repos/{owner}/{name}/actions/secrets",
                 web::get().to(fake_list_secrets),
@@ -789,9 +849,17 @@ async fn a_mirror_secret_is_sealed_to_its_repository_and_can_be_replaced_listed_
     init_public_repo(&root.join("acme").join("site"));
 
     // GitHub has no mirror repository until the first mirror creates it.
-    let error = set_mirror_secret(&endpoints, &db, "acme", "site", "DEPLOY_KEY", "s3cret")
-        .await
-        .unwrap_err();
+    let error = set_mirror_secret(
+        &endpoints,
+        &db,
+        &root_str,
+        "acme",
+        "site",
+        "DEPLOY_KEY",
+        "s3cret",
+    )
+    .await
+    .unwrap_err();
     assert!(error.contains("not on GitHub yet"), "{error}");
 
     assert!(matches!(
@@ -799,25 +867,41 @@ async fn a_mirror_secret_is_sealed_to_its_repository_and_can_be_replaced_listed_
         Outcome::Mirrored { .. }
     ));
 
-    let target = set_mirror_secret(&endpoints, &db, "acme", "site", "DEPLOY_KEY", "s3cret")
-        .await
-        .unwrap();
+    let target = set_mirror_secret(
+        &endpoints,
+        &db,
+        &root_str,
+        "acme",
+        "site",
+        "DEPLOY_KEY",
+        "s3cret",
+    )
+    .await
+    .unwrap();
     assert_eq!(target, "octo/acme-site-mirror");
     assert_eq!(
         fake.open("octo/acme-site-mirror", "DEPLOY_KEY").as_deref(),
         Some("s3cret")
     );
 
-    set_mirror_secret(&endpoints, &db, "acme", "site", "DEPLOY_KEY", "rotated")
-        .await
-        .unwrap();
+    set_mirror_secret(
+        &endpoints,
+        &db,
+        &root_str,
+        "acme",
+        "site",
+        "DEPLOY_KEY",
+        "rotated",
+    )
+    .await
+    .unwrap();
     assert_eq!(
         fake.open("octo/acme-site-mirror", "DEPLOY_KEY").as_deref(),
         Some("rotated"),
         "saving a name again replaces its value"
     );
 
-    let listed = list_mirror_secrets(&endpoints, &db, "acme", "site")
+    let listed = list_mirror_secrets(&endpoints, &db, &root_str, "acme", "site")
         .await
         .unwrap();
     assert_eq!(listed.target, "octo/acme-site-mirror");
@@ -829,35 +913,43 @@ async fn a_mirror_secret_is_sealed_to_its_repository_and_can_be_replaced_listed_
     assert_eq!(names, vec!["DEPLOY_KEY"]);
 
     assert!(
-        set_mirror_secret(&endpoints, &db, "acme", "site", "GITHUB_TOKEN", "x")
-            .await
-            .is_err(),
+        set_mirror_secret(
+            &endpoints,
+            &db,
+            &root_str,
+            "acme",
+            "site",
+            "GITHUB_TOKEN",
+            "x"
+        )
+        .await
+        .is_err(),
         "a name GitHub reserves is refused before anything is sent"
     );
     assert!(
-        set_mirror_secret(&endpoints, &db, "acme", "site", "DEPLOY_KEY", "")
+        set_mirror_secret(&endpoints, &db, &root_str, "acme", "site", "DEPLOY_KEY", "")
             .await
             .is_err(),
         "an empty value is refused"
     );
 
-    delete_mirror_secret(&endpoints, &db, "acme", "site", "DEPLOY_KEY")
+    delete_mirror_secret(&endpoints, &db, &root_str, "acme", "site", "DEPLOY_KEY")
         .await
         .unwrap();
     assert!(
-        list_mirror_secrets(&endpoints, &db, "acme", "site")
+        list_mirror_secrets(&endpoints, &db, &root_str, "acme", "site")
             .await
             .unwrap()
             .secrets
             .is_empty()
     );
-    let error = delete_mirror_secret(&endpoints, &db, "acme", "site", "DEPLOY_KEY")
+    let error = delete_mirror_secret(&endpoints, &db, &root_str, "acme", "site", "DEPLOY_KEY")
         .await
         .unwrap_err();
     assert!(error.contains("No secret of that name"), "{error}");
 
     db.delete_github_mirror_settings().await.unwrap();
-    let error = list_mirror_secrets(&endpoints, &db, "acme", "site")
+    let error = list_mirror_secrets(&endpoints, &db, &root_str, "acme", "site")
         .await
         .err()
         .unwrap();
@@ -869,9 +961,262 @@ async fn a_mirror_secret_is_sealed_to_its_repository_and_can_be_replaced_listed_
 }
 
 #[actix_web::test]
-async fn the_mirrors_pages_list_public_repositories_and_manage_secrets_for_the_admin_only() {
+async fn a_mirror_goes_to_the_chosen_owner_and_removing_it_deletes_the_repository_pushed_to() {
+    let root =
+        std::env::temp_dir().join(format!("test_twig_github_owner_{}", uuid::Uuid::new_v4()));
+    let github_root = root.with_extension("github");
+    std::fs::create_dir_all(&github_root).unwrap();
+    let api = start_fake_github(github_root.clone(), "good-token").await;
+    let config = config_for(&root, api, &github_root);
+    let endpoints = config.github().clone();
+    let db = crate::db::Database::new(config.db_path());
+    db.init_tables().await.unwrap();
+    db.save_github_mirror_settings("good-token", "octo")
+        .await
+        .unwrap();
+    let root_str = root.to_string_lossy().into_owned();
+    init_public_repo(&root.join("acme").join("site"));
+
+    assert!(matches!(
+        mirror_repo(&db, &endpoints, &root_str, "acme", "site").await,
+        Outcome::Mirrored { .. }
+    ));
+    let repo_id = repo_id_of(&root_str, "acme", "site").await.unwrap();
+
+    let choices = owner_choices(&endpoints, &db).await.unwrap();
+    assert_eq!(choices.account, "octo");
+    assert_eq!(choices.organizations, vec!["widgets".to_string()]);
+    assert!(choices.organizations_error.is_none());
+
+    assert!(
+        set_mirror_owner(&db, &root_str, "acme", "site", "not valid")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        set_mirror_owner(&db, &root_str, "acme", "site", "widgets")
+            .await
+            .unwrap(),
+        "widgets"
+    );
+    assert!(matches!(
+        mirror_repo(&db, &endpoints, &root_str, "acme", "site").await,
+        Outcome::Mirrored { .. }
+    ));
+    assert!(
+        github_root
+            .join("widgets")
+            .join("acme-site-mirror.git")
+            .is_dir(),
+        "the mirror goes to the chosen organization"
+    );
+    assert!(
+        github_root
+            .join("octo")
+            .join("acme-site-mirror.git")
+            .is_dir(),
+        "an existing mirror is not moved"
+    );
+
+    // A failed push to an owner GitHub refuses does not hide the mirror that exists.
+    set_mirror_owner(&db, &root_str, "acme", "site", "nobody")
+        .await
+        .unwrap();
+    let outcome = mirror_repo(&db, &endpoints, &root_str, "acme", "site").await;
+    assert!(
+        matches!(&outcome, Outcome::Failed(error) if error.contains("404")),
+        "{outcome:?}"
+    );
+    let last = db.github_mirror_result(&repo_id).await.unwrap().unwrap();
+    assert_eq!(last.github_owner, "widgets");
+
+    let removed = remove_mirror(&endpoints, &db, &root_str, "acme", "site")
+        .await
+        .unwrap();
+    assert_eq!(removed.as_deref(), Some("widgets/acme-site-mirror"));
+    assert!(
+        !github_root
+            .join("widgets")
+            .join("acme-site-mirror.git")
+            .exists()
+    );
+    assert!(
+        github_root
+            .join("octo")
+            .join("acme-site-mirror.git")
+            .is_dir(),
+        "only the repository Twig pushed to is deleted"
+    );
+    assert!(db.github_mirror_result(&repo_id).await.unwrap().is_none());
+    assert!(
+        !db.github_mirror_repo_settings(&repo_id)
+            .await
+            .unwrap()
+            .enabled
+    );
+
+    assert!(
+        matches!(
+            mirror_repo(&db, &endpoints, &root_str, "acme", "site").await,
+            Outcome::Skipped(_)
+        ),
+        "the next push does not create a removed mirror"
+    );
+    assert_eq!(
+        remove_mirror(&endpoints, &db, &root_str, "acme", "site")
+            .await
+            .unwrap(),
+        None,
+        "removing again finds nothing on GitHub"
+    );
+
+    set_mirror_owner(&db, &root_str, "acme", "site", "widgets")
+        .await
+        .unwrap();
+    turn_on_mirror(&db, &root_str, "acme", "site")
+        .await
+        .unwrap();
+    assert!(matches!(
+        mirror_repo(&db, &endpoints, &root_str, "acme", "site").await,
+        Outcome::Mirrored { .. }
+    ));
+    assert!(
+        github_root
+            .join("widgets")
+            .join("acme-site-mirror.git")
+            .is_dir(),
+        "turning mirroring on again uses the owner that was chosen"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&github_root);
+    let _ = std::fs::remove_file(root.with_extension("db"));
+}
+
+#[actix_web::test]
+async fn a_secret_set_on_every_mirror_skips_the_mirrors_that_are_off() {
     let root = std::env::temp_dir().join(format!(
-        "test_twig_github_mirrors_page_{}",
+        "test_twig_github_secrets_all_{}",
+        uuid::Uuid::new_v4()
+    ));
+    let github_root = root.with_extension("github");
+    std::fs::create_dir_all(&github_root).unwrap();
+    let (api, fake) = start_fake_github_with_secrets(github_root.clone(), "good-token").await;
+    let config = config_for(&root, api, &github_root);
+    let endpoints = config.github().clone();
+    let db = crate::db::Database::new(config.db_path());
+    db.init_tables().await.unwrap();
+    let owner = crate::auth::create_user(
+        "bulk-owner".to_string(),
+        "bulk-owner@example.com".to_string(),
+        "password123",
+    )
+    .unwrap();
+    db.create_user(&owner).await.unwrap();
+    let namespace = crate::auth::create_namespace("acme".to_string(), owner.id.clone());
+    db.create_namespace(&namespace).await.unwrap();
+    let root_str = root.to_string_lossy().into_owned();
+    init_public_repo(&root.join("acme").join("site"));
+    init_public_repo(&root.join("acme").join("docs"));
+    init_private_repo(&root.join("acme").join("secret"));
+
+    let error = set_secret_on_all_mirrors(&endpoints, &db, &root_str, "DEPLOY_KEY", "s3cret")
+        .await
+        .err()
+        .unwrap();
+    assert!(error.contains("Save a GitHub token"), "{error}");
+
+    db.save_github_mirror_settings("good-token", "octo")
+        .await
+        .unwrap();
+    let error = set_secret_on_all_mirrors(&endpoints, &db, &root_str, "GITHUB_TOKEN", "x")
+        .await
+        .err()
+        .unwrap();
+    assert!(error.contains("GITHUB_"), "{error}");
+    let error = set_secret_on_all_mirrors(&endpoints, &db, &root_str, "DEPLOY_KEY", "")
+        .await
+        .err()
+        .unwrap();
+    assert!(error.contains("Enter a value"), "{error}");
+
+    // Only the site has a mirror on GitHub, so the docs mirror is reported as failed
+    // while the site still gets the secret.
+    assert!(matches!(
+        mirror_repo(&db, &endpoints, &root_str, "acme", "site").await,
+        Outcome::Mirrored { .. }
+    ));
+    let done = set_secret_on_all_mirrors(&endpoints, &db, &root_str, "DEPLOY_KEY", "s3cret")
+        .await
+        .unwrap();
+    assert_eq!(done.off, 0);
+    let summary: Vec<(&str, bool)> = done
+        .results
+        .iter()
+        .map(|result| (result.repo.repo.as_str(), result.result.is_ok()))
+        .collect();
+    assert_eq!(summary, vec![("docs", false), ("site", true)]);
+    let docs_error = done.results[0].result.as_ref().unwrap_err();
+    assert!(docs_error.contains("not on GitHub yet"), "{docs_error}");
+    assert_eq!(
+        done.results[1].result.as_deref().ok(),
+        Some("octo/acme-site-mirror")
+    );
+    assert!(fake.open("octo/acme-docs-mirror", "DEPLOY_KEY").is_none());
+
+    // Once the docs mirror exists, one form sets the same name on both mirrors.
+    assert!(matches!(
+        mirror_repo(&db, &endpoints, &root_str, "acme", "docs").await,
+        Outcome::Mirrored { .. }
+    ));
+    let done = set_secret_on_all_mirrors(&endpoints, &db, &root_str, "DEPLOY_KEY", "rotated")
+        .await
+        .unwrap();
+    assert!(done.results.iter().all(|result| result.result.is_ok()));
+    for mirror in ["octo/acme-site-mirror", "octo/acme-docs-mirror"] {
+        assert_eq!(
+            fake.open(mirror, "DEPLOY_KEY").as_deref(),
+            Some("rotated"),
+            "{mirror} gets the value sealed to its own key"
+        );
+    }
+
+    // A mirror that is removed is left out, and counted.
+    remove_mirror(&endpoints, &db, &root_str, "acme", "docs")
+        .await
+        .unwrap();
+    let done = set_secret_on_all_mirrors(&endpoints, &db, &root_str, "DEPLOY_KEY", "later")
+        .await
+        .unwrap();
+    assert_eq!(done.off, 1);
+    assert_eq!(done.results.len(), 1);
+    assert_eq!(done.results[0].repo.repo, "site");
+    assert!(
+        !github_root
+            .join("octo")
+            .join("acme-docs-mirror.git")
+            .exists(),
+        "setting secrets does not create a removed mirror"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&github_root);
+    let _ = std::fs::remove_file(root.with_extension("db"));
+}
+
+/// The address a redirect sends the browser to.
+fn location_of(response: &actix_web::dev::ServiceResponse) -> Option<String> {
+    response
+        .headers()
+        .get("Location")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+#[actix_web::test]
+async fn the_github_page_is_one_page_in_order_and_manages_mirrors_for_the_admin_only() {
+    let root = std::env::temp_dir().join(format!(
+        "test_twig_github_page_all_{}",
         uuid::Uuid::new_v4()
     ));
     let github_root = root.with_extension("github");
@@ -908,52 +1253,71 @@ async fn the_mirrors_pages_list_public_repositories_and_manage_secrets_for_the_a
     let ordinary_session = auth_state.create_session(ordinary.id).await.unwrap();
 
     init_public_repo(&root.join("acme").join("site"));
+    init_public_repo(&root.join("acme").join("docs"));
     init_private_repo(&root.join("acme").join("secret"));
     let app = page_app(config.clone(), auth_state.clone()).await;
 
-    let (status, _) = send(&app, get_with("/manage/github/mirrors", None)).await;
+    let (status, _) = send(&app, get_with("/manage/github", None)).await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
         "anonymous visitors are refused"
     );
-    let (status, _) = send(
-        &app,
-        get_with("/manage/github/mirrors", Some(&ordinary_session)),
-    )
-    .await;
+    let (status, _) = send(&app, get_with("/manage/github", Some(&ordinary_session))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "other users are refused");
 
-    let (status, body) = send(
-        &app,
-        get_with("/manage/github/mirrors", Some(&admin_session)),
-    )
-    .await;
+    // The four steps appear top to bottom, and a private repository is not listed.
+    let (status, body) = send(&app, get_with("/manage/github", Some(&admin_session))).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("acme/site"), "{body}");
-    assert!(body.contains("acme-site-mirror"), "{body}");
-    assert!(body.contains("Not mirrored yet"), "{body}");
+    let steps = [
+        "1. GitHub account",
+        "2. Repositories",
+        "4. Secrets on every mirror",
+    ];
+    let positions: Vec<usize> = steps
+        .iter()
+        .map(|step| {
+            body.find(step)
+                .unwrap_or_else(|| panic!("{step} missing: {body}"))
+        })
+        .collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{body}");
+    assert!(
+        body.contains("acme/site") && body.contains("acme/docs"),
+        "{body}"
+    );
     assert!(
         !body.contains("acme/secret"),
         "private repositories are not listed: {body}"
     );
 
-    let (status, _) = send(
+    // Choosing a repository opens step 3 between the list and the secrets step.
+    let (status, body) = send(
         &app,
-        get_with("/manage/github/mirrors/acme/secret", Some(&admin_session)),
+        get_with("/manage/github?repo=acme%2Fsite", Some(&admin_session)),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::NOT_FOUND,
-        "a private repository has no mirror page"
-    );
+    assert_eq!(status, StatusCode::OK);
+    let chosen = body
+        .find("3. Mirror of acme/site")
+        .expect("step 3 is shown");
+    assert!(body.find("2. Repositories").unwrap() < chosen);
+    assert!(chosen < body.find("4. Secrets on every mirror").unwrap());
+    assert!(body.contains("octo/acme-site-mirror"), "{body}");
 
-    // Before the first mirror, GitHub has no repository to hold the secret.
+    let (status, body) = send(
+        &app,
+        get_with("/manage/github?repo=acme%2Fsecret", Some(&admin_session)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("is not a public repository"), "{body}");
+
+    // A secret cannot be set before the first mirror creates the GitHub repository.
     let (status, body) = send(
         &app,
         form_request(
-            "/manage/github/mirrors/acme/site/secrets",
+            "/manage/github/repos/acme/site/secrets",
             Some(&admin_session),
             "name=API_KEY&value=hunter2",
         ),
@@ -961,29 +1325,27 @@ async fn the_mirrors_pages_list_public_repositories_and_manage_secrets_for_the_a
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("not on GitHub yet"), "{body}");
-    assert!(!body.contains("hunter2"), "{body}");
     assert!(fake.open("octo/acme-site-mirror", "API_KEY").is_none());
 
-    let (status, body) = send(
+    let (status, _) = send(
         &app,
         form_request(
-            "/manage/github/mirrors/acme/site/secrets",
+            "/manage/github/repos/acme/site/secrets",
             Some(&ordinary_session),
             "name=API_KEY&value=hunter2",
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN);
 
     assert!(matches!(
         mirror_repo(&db, &endpoints, &root_str, "acme", "site").await,
         Outcome::Mirrored { .. }
     ));
-
     let (status, body) = send(
         &app,
         form_request(
-            "/manage/github/mirrors/acme/site/secrets",
+            "/manage/github/repos/acme/site/secrets",
             Some(&admin_session),
             "name=API_KEY&value=hunter2",
         ),
@@ -1003,66 +1365,252 @@ async fn the_mirrors_pages_list_public_repositories_and_manage_secrets_for_the_a
         Some("hunter2")
     );
 
+    // The owner is chosen from the account and the organizations the token can see.
     let (status, body) = send(
         &app,
-        get_with("/manage/github/mirrors/acme/site", Some(&admin_session)),
+        get_with("/manage/github?repo=acme%2Fsite", Some(&admin_session)),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("Secrets: acme/site"), "{body}");
     assert!(body.contains("API_KEY"), "{body}");
-    assert!(!body.contains("hunter2"), "{body}");
+    assert!(body.contains("<option value=\"widgets\""), "{body}");
 
     let (status, body) = send(
+        &app,
+        form_request(
+            "/manage/github/repos/acme/site/owner",
+            Some(&admin_session),
+            "owner=bad%20name",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("Choose an account or organization name"),
+        "{body}"
+    );
+
+    let (status, body) = send(
+        &app,
+        form_request(
+            "/manage/github/repos/acme/site/owner",
+            Some(&admin_session),
+            "owner=widgets",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("Mirrors of this repository go to widgets"),
+        "{body}"
+    );
+    let (status, _) = send(
+        &app,
+        form_request(
+            "/manage/github/repos/acme/site/owner",
+            Some(&ordinary_session),
+            "owner=widgets",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    assert!(matches!(
+        mirror_repo(&db, &endpoints, &root_str, "acme", "site").await,
+        Outcome::Mirrored { .. }
+    ));
+    assert!(
+        github_root
+            .join("widgets")
+            .join("acme-site-mirror.git")
+            .is_dir()
+    );
+    let (status, body) = send(&app, get_with("/manage/github", Some(&admin_session))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("widgets/acme-site-mirror"), "{body}");
+
+    // Removing deletes the GitHub repository that was pushed to, and turns mirroring off.
+    let (status, _) = send(
+        &app,
+        form_request(
+            "/manage/github/repos/acme/site/remove",
+            Some(&ordinary_session),
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = send(
+        &app,
+        form_request(
+            "/manage/github/repos/acme/site/remove",
+            Some(&admin_session),
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("Deleted widgets/acme-site-mirror from GitHub"),
+        "{body}"
+    );
+    assert!(body.contains("Turn on mirroring"), "{body}");
+    assert!(
+        !github_root
+            .join("widgets")
+            .join("acme-site-mirror.git")
+            .exists()
+    );
+
+    // Turning mirroring on mirrors the repository again, in the background.
+    let (status, body) = send(
+        &app,
+        form_request(
+            "/manage/github/repos/acme/site/turn-on",
+            Some(&admin_session),
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Mirroring is on"), "{body}");
+    for _ in 0..200 {
+        if github_root
+            .join("widgets")
+            .join("acme-site-mirror.git")
+            .is_dir()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        github_root
+            .join("widgets")
+            .join("acme-site-mirror.git")
+            .is_dir()
+    );
+
+    // Setting one secret on every mirror that is on. The docs mirror was never created.
+    let (status, body) = send(
+        &app,
+        form_request(
+            "/manage/github/secrets",
+            Some(&admin_session),
+            "name=DEPLOY_KEY&value=abc",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("Saved DEPLOY_KEY on 1 of 2 mirrors"),
+        "{body}"
+    );
+    assert!(body.contains("acme/docs"), "{body}");
+    assert!(!body.contains("abc"), "{body}");
+
+    // The old Mirrors addresses lead to this page.
+    let response = test::call_service(
         &app,
         get_with("/manage/github/mirrors", Some(&admin_session)),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("Mirrored"), "{body}");
-    assert!(
-        body.contains("href=\"/manage/github/mirrors\""),
-        "the Manage tabs link to the mirrors: {body}"
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(location_of(&response).as_deref(), Some("/manage/github"));
+    let response = test::call_service(
+        &app,
+        get_with("/manage/github/mirrors/acme/site", Some(&admin_session)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        location_of(&response).as_deref(),
+        Some("/manage/github?repo=acme%2Fsite")
     );
 
-    let (status, body) = send(
-        &app,
-        form_request(
-            "/manage/github/mirrors/acme/site/secrets",
-            Some(&admin_session),
-            "name=GITHUB_TOKEN&value=x",
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("does not start with GITHUB_"), "{body}");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&github_root);
+    let _ = std::fs::remove_file(root.with_extension("db"));
+}
 
-    let (status, body) = send(
-        &app,
-        form_request(
-            "/manage/github/mirrors/acme/site/secrets/delete",
-            Some(&ordinary_session),
-            "name=API_KEY",
-        ),
+#[actix_web::test]
+async fn the_repository_list_is_searched_and_shown_a_page_at_a_time() {
+    let root =
+        std::env::temp_dir().join(format!("test_twig_github_paging_{}", uuid::Uuid::new_v4()));
+    let github_root = root.with_extension("github");
+    std::fs::create_dir_all(&github_root).unwrap();
+    let api = start_fake_github(github_root.clone(), "good-token").await;
+    let config =
+        config_for(&root, api, &github_root).with_admin_user(Some("mirror-admin".to_string()));
+    let db = crate::db::Database::new(config.db_path());
+    db.init_tables().await.unwrap();
+    db.save_github_mirror_settings("good-token", "octo")
+        .await
+        .unwrap();
+    let auth_state = web::Data::new(auth::TwigContext::new(db.clone(), "secure".to_string()));
+    let admin = auth::create_user(
+        "mirror-admin".to_string(),
+        "mirror-admin@example.com".to_string(),
+        "password123",
     )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    .unwrap();
+    db.create_user(&admin).await.unwrap();
+    let namespace = auth::create_namespace("acme".to_string(), admin.id.clone());
+    db.create_namespace(&namespace).await.unwrap();
+    let admin_session = auth_state.create_session(admin.id).await.unwrap();
 
-    let (status, body) = send(
-        &app,
-        form_request(
-            "/manage/github/mirrors/acme/site/secrets/delete",
-            Some(&admin_session),
-            "name=API_KEY",
-        ),
-    )
-    .await;
+    for index in 0..27 {
+        init_public_repo(&root.join("acme").join(format!("r{index:02}")));
+    }
+    init_public_repo(&root.join("acme").join("site"));
+    let app = page_app(config.clone(), auth_state.clone()).await;
+
+    // Twenty-five repositories on the first page, and the rest on the next.
+    let (status, body) = send(&app, get_with("/manage/github", Some(&admin_session))).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        body.contains("Deleted API_KEY from octo/acme-site-mirror."),
+        body.contains("Showing 25 of 28 matching repositories"),
         "{body}"
     );
-    assert!(fake.open("octo/acme-site-mirror", "API_KEY").is_none());
+    assert!(body.contains("Page 1 of 2"), "{body}");
+    assert!(
+        !body.contains("acme/site<"),
+        "site is on the second page: {body}"
+    );
+
+    let (status, body) = send(
+        &app,
+        get_with("/manage/github?page=2", Some(&admin_session)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("Showing 3 of 28 matching repositories"),
+        "{body}"
+    );
+    assert!(body.contains("acme/site"), "{body}");
+
+    // The search narrows the list, and a search with no match says so.
+    let (status, body) = send(
+        &app,
+        get_with("/manage/github?q=SITE", Some(&admin_session)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("Showing 1 of 1 matching repositories (28 public in all)"),
+        "{body}"
+    );
+    assert!(body.contains("acme/site"), "{body}");
+    assert!(!body.contains("acme/r00"), "{body}");
+
+    let (status, body) = send(
+        &app,
+        get_with("/manage/github?q=nothing-like-this", Some(&admin_session)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("No repository matches"), "{body}");
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&github_root);

@@ -1,9 +1,10 @@
 //! Mirrors public repositories to GitHub. Once a push is accepted, the server pushes
 //! the repository's branches and tags to a GitHub repository named
-//! `{namespace}-{repo}-mirror` under the account that owns the saved token. The
+//! `{namespace}-{repo}-mirror` under the owner the admin chose for it: the account
+//! that owns the saved token, unless another account or organization was picked. The
 //! push runs in the background, one mirror at a time, and never delays the push
-//! response. Private repositories are never mirrored. The module also sets and
-//! deletes the Actions secrets of a mirror.
+//! response. Private repositories are never mirrored. The module also removes mirrors,
+//! and sets and deletes the Actions secrets of a mirror.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -12,7 +13,10 @@ use actix_web::web;
 use tokio::sync::Semaphore;
 
 use crate::config::{self, GithubEndpoints};
-use crate::db::{Database, github_mirror::MirrorSettings};
+use crate::db::{
+    Database,
+    github_mirror::{MirrorAttempt, MirrorSettings},
+};
 use crate::git::bare::{RepoHandle, get_repos_with_info, is_repo_private};
 
 mod api;
@@ -27,6 +31,8 @@ pub use api::{GitHubApi, SecretSummary};
 pub const MIRROR_SUFFIX: &str = "-mirror";
 /// GitHub's limit on repository names.
 const GITHUB_NAME_LIMIT: usize = 100;
+/// Sent when a mirror is managed before a token is saved.
+const NO_TOKEN_MESSAGE: &str = "Save a GitHub token on the GitHub page before managing mirrors.";
 
 /// What one mirror attempt did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,9 +76,12 @@ pub fn queue_after_push(
 pub struct PublicRepo {
     pub namespace: String,
     pub repo: String,
+    /// The repository's stable ID, which its mirror choices are saved under.
+    pub repo_id: String,
 }
 
-/// Lists every public repository on the server. Private repositories are left out.
+/// Lists every public repository on the server. Private repositories are left out. A
+/// repository whose ID cannot be read is left out too, and logged.
 ///
 /// # Errors
 ///
@@ -84,32 +93,53 @@ pub async fn public_repositories(
     let namespaces = db.get_all_namespaces_with_owners().await?;
     let root = project_root.to_string();
     tokio::task::spawn_blocking(move || {
-        namespaces
+        let mut repos: Vec<PublicRepo> = namespaces
             .into_iter()
             .flat_map(|(namespace, _owner)| {
                 get_repos_with_info(&root, &namespace.name)
                     .into_iter()
                     .filter(|repo| !repo.is_private)
-                    .map(move |repo| PublicRepo {
-                        namespace: namespace.name.clone(),
-                        repo: repo.name,
-                    })
+                    .filter_map(
+                        |repo| match repo_id_at(&root, &namespace.name, &repo.name) {
+                            Ok(repo_id) => Some(PublicRepo {
+                                namespace: namespace.name.clone(),
+                                repo: repo.name,
+                                repo_id,
+                            }),
+                            Err(error) => {
+                                log::error!(
+                                    "Skipping {}/{} in the GitHub mirror list: {error}",
+                                    namespace.name,
+                                    repo.name
+                                );
+                                None
+                            }
+                        },
+                    )
                     .collect::<Vec<_>>()
             })
-            .collect::<Vec<_>>()
+            .collect();
+        repos.sort_by(|left, right| {
+            (&left.namespace, &left.repo).cmp(&(&right.namespace, &right.repo))
+        });
+        repos
     })
     .await
     .map_err(|error| format!("Failed to list repositories: {error}"))
 }
 
 /// Mirrors every public repository on the server, one after another, in the
-/// background. Returns how many were queued. Private repositories are left out.
+/// background. Returns how many were queued. Private repositories are left out, and
+/// so are those whose mirror is off.
 pub async fn queue_all(server: web::Data<config::Server>, db: Database) -> Result<usize, String> {
     let repos = public_repositories(&db, server.project_root()).await?;
 
     let queued = repos.len();
     actix_web::rt::spawn(async move {
-        for PublicRepo { namespace, repo } in repos {
+        for PublicRepo {
+            namespace, repo, ..
+        } in repos
+        {
             let Ok(_slot) = lane().acquire().await else {
                 return;
             };
@@ -139,6 +169,186 @@ pub async fn is_public_repo(project_root: &str, namespace: &str, repo: &str) -> 
     .unwrap_or(false)
 }
 
+/// The stable ID of an existing repository. It is created on first use.
+///
+/// # Errors
+///
+/// Returns an error when the repository does not exist or cannot be opened.
+pub async fn repo_id_of(project_root: &str, namespace: &str, repo: &str) -> Result<String, String> {
+    let (root, namespace, repo) = (
+        project_root.to_string(),
+        namespace.to_string(),
+        repo.to_string(),
+    );
+    tokio::task::spawn_blocking(move || repo_id_at(&root, &namespace, &repo))
+        .await
+        .map_err(|error| format!("Failed to read the repository: {error}"))?
+}
+
+fn repo_id_at(project_root: &str, namespace: &str, repo: &str) -> Result<String, String> {
+    crate::git::reserved::validate_repo_name(repo)?;
+    let bare_path =
+        crate::git::repo::checked_namespace_path(Path::new(project_root), namespace)?.join(repo);
+    if !bare_path.is_dir() {
+        return Err(format!("{namespace}/{repo} does not exist"));
+    }
+    RepoHandle::open(project_root, namespace, repo)
+        .map_err(|error| format!("Failed to open the repository: {error}"))?
+        .repo_id()
+        .map_err(|error| format!("Failed to read the repository ID: {error}"))
+}
+
+/// The GitHub accounts and organizations a mirror can be pushed to.
+pub struct OwnerChoices {
+    /// The token's own account, which is the default.
+    pub account: String,
+    /// Organizations the token can see. Empty when they could not be listed.
+    pub organizations: Vec<String>,
+    /// Why the organizations could not be listed, when they could not.
+    pub organizations_error: Option<String>,
+}
+
+/// The owners a mirror can be pushed to, with the token's account first.
+///
+/// # Errors
+///
+/// Returns an error when no token is saved or the token cannot be read. A failure to
+/// list the organizations is reported in the result, so the account can still be used.
+pub async fn owner_choices(
+    endpoints: &GithubEndpoints,
+    db: &Database,
+) -> Result<OwnerChoices, String> {
+    let settings = token_settings(db).await?;
+    let (organizations, organizations_error) = match GitHubApi::new(&endpoints.api) {
+        Ok(api) => match api.list_organizations(&settings.token).await {
+            Ok(list) => (list, None),
+            Err(error) => (Vec::new(), Some(redact(&error, &settings.token))),
+        },
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    Ok(OwnerChoices {
+        account: settings.login,
+        organizations,
+        organizations_error,
+    })
+}
+
+/// Chooses the GitHub account or organization that a repository's mirror is pushed to.
+/// The account itself is stored as the default. An existing mirror is not moved, so
+/// the next push creates the mirror under the new owner.
+///
+/// # Errors
+///
+/// Returns an error when the owner name is not one GitHub accepts, or the repository
+/// does not exist.
+pub async fn set_mirror_owner(
+    db: &Database,
+    project_root: &str,
+    namespace: &str,
+    repo: &str,
+    owner: &str,
+) -> Result<String, String> {
+    if !is_github_name(owner) {
+        return Err("Choose an account or organization name of letters, digits, hyphens, underscores and dots.".to_string());
+    }
+    let settings = token_settings(db).await?;
+    let repo_id = repo_id_of(project_root, namespace, repo).await?;
+    let owner = if owner.eq_ignore_ascii_case(&settings.login) {
+        None
+    } else {
+        Some(owner.to_string())
+    };
+    let mut saved = db.github_mirror_repo_settings(&repo_id).await?;
+    saved.owner.clone_from(&owner);
+    db.save_github_mirror_repo_settings(&repo_id, &saved)
+        .await?;
+    log::info!(
+        "GitHub mirror of {namespace}/{repo} now goes to {}",
+        owner.as_deref().unwrap_or(&settings.login)
+    );
+    Ok(owner.unwrap_or(settings.login))
+}
+
+/// Turns a repository's mirror on again, after it was removed. The mirror is created on
+/// the next push, or as soon as the caller queues one.
+///
+/// # Errors
+///
+/// Returns an error when no token is saved or the repository does not exist.
+pub async fn turn_on_mirror(
+    db: &Database,
+    project_root: &str,
+    namespace: &str,
+    repo: &str,
+) -> Result<(), String> {
+    token_settings(db).await?;
+    let repo_id = repo_id_of(project_root, namespace, repo).await?;
+    let mut saved = db.github_mirror_repo_settings(&repo_id).await?;
+    saved.enabled = true;
+    db.save_github_mirror_repo_settings(&repo_id, &saved)
+        .await?;
+    log::info!("GitHub mirror of {namespace}/{repo} turned on");
+    Ok(())
+}
+
+/// Removes a repository's mirror. The GitHub repository Twig last pushed to is deleted,
+/// and mirroring of the repository is turned off, so the next push does not create the
+/// mirror again. Nothing changes when GitHub refuses the deletion.
+///
+/// Returns `owner/name` of the deleted GitHub repository, or `None` when there was no
+/// mirror on GitHub to delete.
+///
+/// # Errors
+///
+/// Returns an error when no token is saved, the repository does not exist, or GitHub
+/// refuses the deletion.
+pub async fn remove_mirror(
+    endpoints: &GithubEndpoints,
+    db: &Database,
+    project_root: &str,
+    namespace: &str,
+    repo: &str,
+) -> Result<Option<String>, String> {
+    let settings = token_settings(db).await?;
+    let repo_id = repo_id_of(project_root, namespace, repo).await?;
+    let mut saved = db.github_mirror_repo_settings(&repo_id).await?;
+    let last = db.github_mirror_result(&repo_id).await?;
+
+    // Only the repository Twig last pushed to is deleted. Nothing else is touched, so a
+    // repository that happens to share the name on GitHub is left alone when Twig did
+    // not push to it.
+    let deleted = match last {
+        Some(last) if !last.github_repo.is_empty() => {
+            let owner = if last.github_owner.is_empty() {
+                settings.login.clone()
+            } else {
+                last.github_owner.clone()
+            };
+            let api = GitHubApi::new(&endpoints.api)?;
+            let existed = api
+                .delete_repo(&settings.token, &owner, &last.github_repo)
+                .await
+                .map_err(|error| redact(&error, &settings.token))?;
+            existed.then(|| format!("{owner}/{}", last.github_repo))
+        }
+        _ => None,
+    };
+
+    saved.enabled = false;
+    db.save_github_mirror_repo_settings(&repo_id, &saved)
+        .await?;
+    db.delete_github_mirror_result(&repo_id).await?;
+    match &deleted {
+        Some(github_repo) => {
+            log::info!("Removed GitHub mirror {github_repo} of {namespace}/{repo}");
+        }
+        None => {
+            log::info!("GitHub mirror of {namespace}/{repo} was turned off; none was on GitHub");
+        }
+    }
+    Ok(deleted)
+}
+
 /// The secrets of a mirror repository, and the GitHub repository they belong to.
 pub struct MirrorSecrets {
     /// `owner/name` of the GitHub repository.
@@ -154,10 +364,11 @@ pub struct MirrorSecrets {
 pub async fn list_mirror_secrets(
     endpoints: &GithubEndpoints,
     db: &Database,
+    project_root: &str,
     namespace: &str,
     repo: &str,
 ) -> Result<MirrorSecrets, String> {
-    let target = MirrorTarget::load(endpoints, db, namespace, repo).await?;
+    let target = MirrorTarget::load(endpoints, db, project_root, namespace, repo).await?;
     let secrets = target
         .api
         .list_secrets(&target.token, &target.owner, &target.name)
@@ -166,6 +377,64 @@ pub async fn list_mirror_secrets(
         target: target.label(),
         secrets,
     })
+}
+
+/// The outcome of setting one secret on one public repository's mirror.
+pub struct MirrorSecretResult {
+    pub repo: PublicRepo,
+    /// `owner/name` of the GitHub repository on success, or the reason it failed.
+    pub result: Result<String, String>,
+}
+
+/// The result of setting a secret on every mirror that is on.
+pub struct SecretOnAllMirrors {
+    /// One result per mirror that is on, in the order the repositories are listed.
+    pub results: Vec<MirrorSecretResult>,
+    /// How many repositories were left out because their mirror is off.
+    pub off: usize,
+}
+
+/// Creates or replaces a secret on every mirror that is on, one mirror after another.
+/// Each value is sealed to that mirror's own key. A mirror that fails does not stop the
+/// others, so each result is returned. Mirrors that are off are left out and counted.
+///
+/// The name, the value and the saved token are checked once up front, so a refusal
+/// there is one error rather than one per mirror.
+///
+/// # Errors
+///
+/// Returns an error when the name or value is refused, no shared token is saved, or the
+/// repositories cannot be listed. Errors for individual mirrors are in the results.
+pub async fn set_secret_on_all_mirrors(
+    endpoints: &GithubEndpoints,
+    db: &Database,
+    project_root: &str,
+    secret: &str,
+    value: &str,
+) -> Result<SecretOnAllMirrors, String> {
+    check_secret(secret, value)?;
+    token_settings(db).await?;
+
+    let mut results = Vec::new();
+    let mut off = 0;
+    for repo in public_repositories(db, project_root).await? {
+        if !db.github_mirror_repo_settings(&repo.repo_id).await?.enabled {
+            off += 1;
+            continue;
+        }
+        let result = set_mirror_secret(
+            endpoints,
+            db,
+            project_root,
+            &repo.namespace,
+            &repo.repo,
+            secret,
+            value,
+        )
+        .await;
+        results.push(MirrorSecretResult { repo, result });
+    }
+    Ok(SecretOnAllMirrors { results, off })
 }
 
 /// Creates or replaces a secret on a repository's mirror. The value is sealed to the
@@ -178,16 +447,14 @@ pub async fn list_mirror_secrets(
 pub async fn set_mirror_secret(
     endpoints: &GithubEndpoints,
     db: &Database,
+    project_root: &str,
     namespace: &str,
     repo: &str,
     secret: &str,
     value: &str,
 ) -> Result<String, String> {
-    check_secret_name(secret)?;
-    if value.is_empty() {
-        return Err("Enter a value for the secret.".to_string());
-    }
-    let target = MirrorTarget::load(endpoints, db, namespace, repo).await?;
+    check_secret(secret, value)?;
+    let target = MirrorTarget::load(endpoints, db, project_root, namespace, repo).await?;
     let key = target
         .api
         .public_key(&target.token, &target.owner, &target.name)
@@ -217,12 +484,13 @@ pub async fn set_mirror_secret(
 pub async fn delete_mirror_secret(
     endpoints: &GithubEndpoints,
     db: &Database,
+    project_root: &str,
     namespace: &str,
     repo: &str,
     secret: &str,
 ) -> Result<String, String> {
     check_secret_name(secret)?;
-    let target = MirrorTarget::load(endpoints, db, namespace, repo).await?;
+    let target = MirrorTarget::load(endpoints, db, project_root, namespace, repo).await?;
     target
         .api
         .delete_secret(&target.token, &target.owner, &target.name, secret)
@@ -231,12 +499,28 @@ pub async fn delete_mirror_secret(
     Ok(target.label())
 }
 
+fn check_secret(secret: &str, value: &str) -> Result<(), String> {
+    check_secret_name(secret)?;
+    if value.is_empty() {
+        return Err("Enter a value for the secret.".to_string());
+    }
+    Ok(())
+}
+
 fn check_secret_name(secret: &str) -> Result<(), String> {
     if secrets::is_secret_name(secret) {
         Ok(())
     } else {
         Err("A secret name uses only letters, digits and underscores, does not start with a digit, and does not start with GITHUB_.".to_string())
     }
+}
+
+/// The saved token, or the message that asks for one.
+async fn token_settings(db: &Database) -> Result<MirrorSettings, String> {
+    db.github_mirror_settings()
+        .await
+        .map_err(|error| format!("Failed to read the GitHub token: {error}"))?
+        .ok_or_else(|| NO_TOKEN_MESSAGE.to_string())
 }
 
 /// The GitHub repository a mirror pushes to, and the shared token that reaches it.
@@ -251,20 +535,21 @@ impl MirrorTarget {
     async fn load(
         endpoints: &GithubEndpoints,
         db: &Database,
+        project_root: &str,
         namespace: &str,
         repo: &str,
     ) -> Result<Self, String> {
-        let settings = db
-            .github_mirror_settings()
-            .await
-            .map_err(|error| format!("Failed to read the GitHub token: {error}"))?
-            .ok_or_else(|| {
-                "Save a GitHub token on the GitHub page before managing secrets.".to_string()
-            })?;
+        let settings = token_settings(db).await?;
+        let repo_id = repo_id_of(project_root, namespace, repo).await?;
+        let owner = db
+            .github_mirror_repo_settings(&repo_id)
+            .await?
+            .owner
+            .unwrap_or(settings.login);
         Ok(Self {
             api: GitHubApi::new(&endpoints.api)?,
             token: settings.token,
-            owner: settings.login,
+            owner,
             name: mirror_name(namespace, repo)?,
         })
     }
@@ -293,8 +578,9 @@ async fn mirror_and_log(
     outcome
 }
 
-/// Mirrors one repository if it is public and a token is saved. The outcome of an
-/// attempt that reached GitHub is recorded in the database for the admin page.
+/// Mirrors one repository if it is public, its mirror is on, and a token is saved. The
+/// outcome of an attempt that reached GitHub is recorded in the database for the admin
+/// page.
 pub async fn mirror_repo(
     db: &Database,
     endpoints: &GithubEndpoints,
@@ -324,35 +610,59 @@ pub async fn mirror_repo(
         Err(error) => return Outcome::Failed(format!("Repository check failed: {error}")),
     };
 
+    let chosen = match db.github_mirror_repo_settings(&repo_id).await {
+        Ok(chosen) => chosen,
+        Err(error) => {
+            return Outcome::Failed(format!("Failed to read the mirror settings: {error}"));
+        }
+    };
+    if !chosen.enabled {
+        return Outcome::Skipped("mirroring is off for this repository");
+    }
+    let owner = chosen.owner.unwrap_or_else(|| settings.login.clone());
+
     let github_repo = match mirror_name(namespace, repo) {
         Ok(name) => name,
         Err(error) => {
-            return record_failure(db, &repo_id, namespace, repo, "", error).await;
+            let attempt = attempt(&repo_id, namespace, repo, &owner, "");
+            return record_failure(db, &attempt, error).await;
         }
     };
+    let attempt = attempt(&repo_id, namespace, repo, &owner, &github_repo);
 
     let bare_path =
         match crate::git::repo::checked_namespace_path(Path::new(project_root), namespace) {
             Ok(directory) => directory.join(repo),
-            Err(error) => {
-                return record_failure(db, &repo_id, namespace, repo, &github_repo, error).await;
-            }
+            Err(error) => return record_failure(db, &attempt, error).await,
         };
 
-    match publish(endpoints, &settings, &bare_path, &github_repo).await {
+    match publish(endpoints, &settings, &owner, &bare_path, &github_repo).await {
         Ok(()) => {
-            if let Err(error) = db
-                .record_github_mirror_result(&repo_id, namespace, repo, &github_repo, true, "")
-                .await
-            {
+            if let Err(error) = db.record_github_mirror_result(&attempt, true, "").await {
                 log::error!("Failed to record the GitHub mirror result: {error}");
             }
             Outcome::Mirrored { github_repo }
         }
         Err(error) => {
             let error = redact(&error, &settings.token);
-            record_failure(db, &repo_id, namespace, repo, &github_repo, error).await
+            record_failure(db, &attempt, error).await
         }
+    }
+}
+
+fn attempt<'a>(
+    repo_id: &'a str,
+    namespace: &'a str,
+    repo: &'a str,
+    github_owner: &'a str,
+    github_repo: &'a str,
+) -> MirrorAttempt<'a> {
+    MirrorAttempt {
+        repo_id,
+        namespace,
+        repo,
+        github_owner,
+        github_repo,
     }
 }
 
@@ -403,46 +713,34 @@ fn inspect(project_root: &str, namespace: &str, repo: &str) -> Result<Inspection
     if is_repo_private(project_root, namespace, repo) {
         return Ok(Inspection::Private);
     }
-    let handle = RepoHandle::open(project_root, namespace, repo)
-        .map_err(|error| format!("Failed to open the repository: {error}"))?;
-    let repo_id = handle
-        .repo_id()
-        .map_err(|error| format!("Failed to read the repository ID: {error}"))?;
+    let repo_id = repo_id_at(project_root, namespace, repo)?;
     Ok(Inspection::Public { repo_id })
 }
 
-/// Makes sure the GitHub repository exists, then pushes the branches and tags.
+/// Makes sure the GitHub repository exists under `owner`, then pushes the branches and
+/// tags.
 async fn publish(
     endpoints: &GithubEndpoints,
     settings: &MirrorSettings,
+    owner: &str,
     bare_path: &Path,
     github_repo: &str,
 ) -> Result<(), String> {
     let api = GitHubApi::new(&endpoints.api)?;
-    api.ensure_repo(&settings.token, &settings.login, github_repo)
+    api.ensure_repo(&settings.token, owner, &settings.login, github_repo)
         .await?;
     push::push_mirror(
         bare_path,
         &endpoints.git,
-        &settings.login,
+        owner,
         github_repo,
         &settings.token,
     )
     .await
 }
 
-async fn record_failure(
-    db: &Database,
-    repo_id: &str,
-    namespace: &str,
-    repo: &str,
-    github_repo: &str,
-    error: String,
-) -> Outcome {
-    if let Err(record_error) = db
-        .record_github_mirror_result(repo_id, namespace, repo, github_repo, false, &error)
-        .await
-    {
+async fn record_failure(db: &Database, attempt: &MirrorAttempt<'_>, error: String) -> Outcome {
+    if let Err(record_error) = db.record_github_mirror_result(attempt, false, &error).await {
         log::error!("Failed to record the GitHub mirror result: {record_error}");
     }
     Outcome::Failed(error)

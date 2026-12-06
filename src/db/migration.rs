@@ -439,6 +439,26 @@ const MIGRATIONS: &[Migration] = &[
             mirrored_at TEXT NOT NULL
         );",
     },
+    // The GitHub account or organization a mirror was pushed to. Recorded so that
+    // removing the mirror later deletes the repository that really exists, even after
+    // the admin chose a different owner. Rows from before this column are empty, which
+    // means the token's account.
+    Migration {
+        name: "add_github_owner_to_mirror_repos",
+        sql: "ALTER TABLE github_mirror_repos ADD COLUMN github_owner TEXT NOT NULL DEFAULT '';",
+    },
+    // Per-repository mirror choices, keyed by the stable repository ID like the results.
+    // An empty owner means the token's account. `enabled` is 0 once the mirror is removed,
+    // so later pushes do not create it again.
+    Migration {
+        name: "create_github_mirror_repo_settings_table",
+        sql: r"CREATE TABLE IF NOT EXISTS github_mirror_repo_settings (
+            repo_id TEXT PRIMARY KEY,
+            owner TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL
+        );",
+    },
 ];
 
 async fn prepare_migrations(conn: &crate::db::sqlite::Connection) -> Result<Vec<String>, String> {
