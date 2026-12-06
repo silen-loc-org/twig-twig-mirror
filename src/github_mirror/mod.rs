@@ -7,7 +7,7 @@
 //! and sets and deletes the Actions secrets of a mirror.
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use actix_web::web;
 use tokio::sync::Semaphore;
@@ -56,6 +56,83 @@ static LANE: OnceLock<Semaphore> = OnceLock::new();
 
 fn lane() -> &'static Semaphore {
     LANE.get_or_init(|| Semaphore::new(1))
+}
+
+/// How far the bulk mirror jobs have got, shown on the GitHub page. Kept in memory, so
+/// it starts again when the server restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    /// Bulk jobs still running.
+    running: usize,
+    /// Repositories queued by the jobs since none was running.
+    pub total: usize,
+    /// Repositories whose attempt has finished.
+    pub done: usize,
+    pub mirrored: usize,
+    pub failed: usize,
+    /// Repositories whose attempt was not made, such as those whose mirror is off.
+    pub skipped: usize,
+}
+
+impl Progress {
+    const EMPTY: Self = Self {
+        running: 0,
+        total: 0,
+        done: 0,
+        mirrored: 0,
+        failed: 0,
+        skipped: 0,
+    };
+
+    /// Whether a bulk job is still running.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.running > 0
+    }
+
+    /// Adds a job of `count` repositories. Jobs that overlap share one count, and a new
+    /// count starts once none is running.
+    fn start(&mut self, count: usize) {
+        if self.running == 0 {
+            *self = Self::EMPTY;
+        }
+        self.running += 1;
+        self.total += count;
+    }
+
+    fn record(&mut self, outcome: &Outcome) {
+        self.done += 1;
+        match outcome {
+            Outcome::Mirrored { .. } => self.mirrored += 1,
+            Outcome::Failed(_) => self.failed += 1,
+            Outcome::NotConfigured | Outcome::Skipped(_) => self.skipped += 1,
+        }
+    }
+
+    fn finish(&mut self) {
+        self.running = self.running.saturating_sub(1);
+    }
+}
+
+static PROGRESS: Mutex<Progress> = Mutex::new(Progress::EMPTY);
+
+fn with_progress<T>(change: impl FnOnce(&mut Progress) -> T) -> T {
+    let mut progress = PROGRESS.lock().unwrap_or_else(PoisonError::into_inner);
+    change(&mut progress)
+}
+
+/// The progress of the bulk mirror jobs.
+pub fn progress() -> Progress {
+    with_progress(|progress| progress.clone())
+}
+
+/// Marks a bulk job as finished when dropped, also when it stops early.
+struct JobGuard;
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        with_progress(Progress::finish);
+    }
 }
 
 /// Starts a mirror of a repository that a push just updated. The push response does
@@ -138,7 +215,9 @@ pub async fn queue_all(server: web::Data<config::Server>, db: Database) -> Resul
     let repos = public_repositories(&db, server.project_root()).await?;
 
     let queued = repos.len();
+    with_progress(|progress| progress.start(queued));
     actix_web::rt::spawn(async move {
+        let _job = JobGuard;
         for PublicRepo {
             namespace, repo, ..
         } in repos
@@ -146,7 +225,8 @@ pub async fn queue_all(server: web::Data<config::Server>, db: Database) -> Resul
             let Ok(_slot) = lane().acquire().await else {
                 return;
             };
-            mirror_and_log(&db, &server, &namespace, &repo).await;
+            let outcome = mirror_and_log(&db, &server, &namespace, &repo).await;
+            with_progress(|progress| progress.record(&outcome));
         }
     });
     Ok(queued)

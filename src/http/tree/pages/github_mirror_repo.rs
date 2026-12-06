@@ -1,18 +1,20 @@
-//! Step 3 of the GitHub page: the mirror of the repository chosen in step 2, and the
-//! secrets set on that mirror. The owner is picked from the token's account and the
-//! organizations it can see. Removing the mirror deletes it on GitHub and turns
+//! The page of one public repository, opened by Manage on the GitHub page. It shows the
+//! mirror of the repository and the secrets set on that mirror. Each part shows its
+//! current state beside the actions on it. The owner is picked from the token's account
+//! and the organizations it can see. Removing the mirror deletes it on GitHub and turns
 //! mirroring off for the repository, so the next push does not create it again.
 
-use actix_web::{HttpRequest, HttpResponse, post, web};
+use actix_web::{HttpRequest, HttpResponse, get, post, web};
 use serde::Deserialize;
 
 use crate::auth::TwigContext;
 use crate::config;
-use crate::db::github_mirror::MirrorRepoSettings;
+use crate::db::github_mirror::{MirrorRepoSettings, MirrorRepoStatus};
 use crate::github_mirror::{self, OwnerChoices, SecretSummary, queue_after_push};
-use crate::http::view::{render_error, render_success};
+use crate::http::view::{render_error, render_layout, render_success};
 
 use super::data::require_admin;
+use super::render_tree_hub;
 
 /// A secret's name and, when setting one, its value. Deleting reads only the name.
 #[derive(Deserialize)]
@@ -57,6 +59,8 @@ struct MirrorPanel {
     owners: Option<OwnerChoices>,
     /// The GitHub repository name, `{namespace}-{repo}-mirror`.
     mirror_name: String,
+    /// The last push of the repository, if it has been mirrored.
+    result: Option<MirrorRepoStatus>,
     notice: Option<MirrorNotice>,
 }
 
@@ -70,38 +74,45 @@ struct SecretsPanel {
     notice: Option<SecretNotice>,
 }
 
-/// Step 3 for the repository named in the page's query (`namespace/repo`). Returns
-/// nothing when no repository is chosen.
-pub async fn selected_section(
-    server: &config::Server,
-    auth_state: &web::Data<TwigContext>,
-    chosen: &str,
-) -> maud::Markup {
-    let Some((namespace, repo)) = split_repo(chosen) else {
-        return maud::html! {};
+/// The page of one public repository, opened by Manage on the GitHub page.
+#[get("/manage/github/repos/{namespace}/{repo}")]
+pub async fn github_repo_page(
+    req: HttpRequest,
+    server: web::Data<config::Server>,
+    auth_state: web::Data<TwigContext>,
+    path: web::Path<(String, String)>,
+) -> HttpResponse {
+    let username = match require_admin(&req, &server, &auth_state).await {
+        Ok(username) => username,
+        Err(response) => return response,
     };
+    let (namespace, repo) = path.into_inner();
     let heading = format!("{namespace}/{repo}");
-    if !github_mirror::is_public_repo(server.project_root(), namespace, repo).await {
-        return maud::html! {
-            section id="github-repo" class="twig-panel" aria-labelledby="github-repo-heading" {
+    if !github_mirror::is_public_repo(server.project_root(), &namespace, &repo).await {
+        let content = maud::html! {
+            (render_tree_hub(server.is_test_user(&username), true, true, Some("github")))
+            section class="twig-panel" {
                 header class="twig-panel-head" {
-                    h1 class="twig-eyebrow" id="github-repo-heading" { "3. Mirror of " (heading) }
+                    h1 class="twig-eyebrow" { "Mirror of " (heading) }
                 }
                 div class="twig-panel-body" {
                     (render_error(&format!("{heading} is not a public repository, so it has no mirror.")))
                 }
             }
         };
+        return HttpResponse::NotFound()
+            .content_type("text/html")
+            .body(render_layout(&content, Some(&username), Some("GitHub Mirror")).into_string());
     }
-    let mirror = load_mirror(server, auth_state, namespace, repo, None).await;
-    let secrets = load_secrets(server, auth_state, namespace, repo, None).await;
-    maud::html! {
+    let mirror = load_mirror(&server, &auth_state, &namespace, &repo, None).await;
+    let secrets = load_secrets(&server, &auth_state, &namespace, &repo, None).await;
+    let content = maud::html! {
+        (render_tree_hub(server.is_test_user(&username), true, true, Some("github")))
         section id="github-repo" class="twig-panel" aria-labelledby="github-repo-heading" {
             header class="twig-panel-head" {
-                h1 class="twig-eyebrow" id="github-repo-heading" { "3. Mirror of " (heading) }
+                h1 class="twig-eyebrow" id="github-repo-heading" { "Mirror of " (heading) }
                 p class="twig-row-meta" {
-                    "The repository chosen in step 2. "
-                    a href="/manage/github" { "Choose another repository" }
+                    a href="/manage/github" { "Back to repositories" }
                     "."
                 }
             }
@@ -110,13 +121,26 @@ pub async fn selected_section(
                 (render_secrets(&secrets))
             }
         }
-    }
+    };
+    HttpResponse::Ok()
+        .content_type("text/html")
+        .body(render_layout(&content, Some(&username), Some("GitHub Mirror")).into_string())
 }
 
-/// `namespace/repo`, or `None` when the value is not that shape.
-fn split_repo(value: &str) -> Option<(&str, &str)> {
-    let (namespace, repo) = value.split_once('/')?;
-    (!namespace.is_empty() && !repo.is_empty() && !repo.contains('/')).then_some((namespace, repo))
+/// A part of a page, split into what is true now and what can be done about it.
+pub(super) fn split(state: maud::Markup, actions: maud::Markup) -> maud::Markup {
+    maud::html! {
+        div class="twig-split" {
+            div class="twig-split-state twig-stack" {
+                h3 class="twig-split-label" { "Current state" }
+                (state)
+            }
+            div class="twig-split-actions twig-stack" {
+                h3 class="twig-split-label" { "Actions" }
+                (actions)
+            }
+        }
+    }
 }
 
 #[post("/manage/github/repos/{namespace}/{repo}/owner")]
@@ -303,19 +327,30 @@ async fn load_mirror(
     } else {
         None
     };
-    let chosen = match github_mirror::repo_id_of(server.project_root(), namespace, repo).await {
-        Ok(repo_id) => match db.github_mirror_repo_settings(&repo_id).await {
-            Ok(chosen) => chosen,
+    let (chosen, result) =
+        match github_mirror::repo_id_of(server.project_root(), namespace, repo).await {
+            Ok(repo_id) => {
+                let chosen = match db.github_mirror_repo_settings(&repo_id).await {
+                    Ok(chosen) => chosen,
+                    Err(error) => {
+                        notice.get_or_insert(MirrorNotice::Failed(error));
+                        MirrorRepoSettings::default()
+                    }
+                };
+                let result = match db.github_mirror_result(&repo_id).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        notice.get_or_insert(MirrorNotice::Failed(error));
+                        None
+                    }
+                };
+                (chosen, result)
+            }
             Err(error) => {
                 notice.get_or_insert(MirrorNotice::Failed(error));
-                MirrorRepoSettings::default()
+                (MirrorRepoSettings::default(), None)
             }
-        },
-        Err(error) => {
-            notice.get_or_insert(MirrorNotice::Failed(error));
-            MirrorRepoSettings::default()
-        }
-    };
+        };
     let owner = chosen.owner.or_else(|| account.clone()).unwrap_or_default();
     MirrorPanel {
         namespace: namespace.to_string(),
@@ -325,6 +360,7 @@ async fn load_mirror(
         enabled: chosen.enabled,
         owners,
         mirror_name: github_mirror::mirror_name(namespace, repo).unwrap_or_default(),
+        result,
         notice,
     }
 }
@@ -412,72 +448,115 @@ fn render_mirror(panel: &MirrorPanel) -> maud::Markup {
             @if let Some(notice) = &panel.notice {
                 (render_mirror_notice(notice))
             }
-            div class="twig-field" {
-                span class="twig-label" { "Status" }
-                @if panel.account.is_none() {
-                    p class="twig-body twig-ink-tertiary" {
-                        "No GitHub token is saved, so nothing is mirrored. Save one in step 1."
-                    }
-                } @else if panel.enabled {
-                    p class="twig-body twig-break" {
-                        "On. Pushes are mirrored to " code class="twig-data" { (target) } "."
-                    }
-                } @else {
-                    p class="twig-body twig-ink-tertiary" {
-                        "Off. Pushes are not mirrored, and the next push does not create a mirror."
-                    }
-                }
-            }
-            @if let Some(choices) = &panel.owners {
-                form
-                    class="twig-form"
-                    hx-post=(format!("{base}/owner"))
-                    hx-target="#github-repo-mirror"
-                    hx-swap="outerHTML"
-                {
+            (split(
+                maud::html! {
                     div class="twig-field" {
-                        label class="twig-label" for="mirror-owner" { "Owner" }
-                        select class="twig-input" name="owner" id="mirror-owner" {
-                            @for option in owner_options(choices, &panel.owner) {
-                                option value=(option) selected[option == panel.owner] { (option) }
+                        span class="twig-label" { "Status" }
+                        @if panel.account.is_none() {
+                            p class="twig-body twig-ink-tertiary" {
+                                "No GitHub token is saved, so nothing is mirrored."
+                            }
+                        } @else if panel.enabled {
+                            p class="twig-body twig-break" {
+                                "On. Pushes are mirrored to " code class="twig-data" { (target) } "."
+                            }
+                        } @else {
+                            p class="twig-body twig-ink-tertiary" {
+                                "Off. Pushes are not mirrored, and the next push does not create a mirror."
                             }
                         }
                     }
-                    p class="twig-body-sm twig-ink-secondary" {
-                        "Your account is the default, and the organizations are those the token can see. "
-                        "Changing the owner does not move an existing mirror: the next push creates one "
-                        "under the new owner. Remove deletes the mirror from the owner it was last pushed to."
+                    @if panel.account.is_some() {
+                        div class="twig-field" {
+                            span class="twig-label" { "Last push" }
+                            p class="twig-body twig-break" {
+                                (result_text(panel.enabled, panel.result.as_ref()))
+                            }
+                        }
                     }
-                    @if let Some(error) = &choices.organizations_error {
-                        p class="twig-body-sm twig-ink-secondary" { "The organizations could not be listed: " (error) }
+                },
+                maud::html! {
+                    @if panel.account.is_none() {
+                        p class="twig-body-sm twig-ink-secondary" {
+                            "Save a GitHub token on the GitHub page to manage this mirror."
+                        }
                     }
-                    div class="twig-form-actions" {
-                        button class="twig-btn twig-btn--primary" type="submit" { "Save owner" }
+                    @if let Some(choices) = &panel.owners {
+                        form
+                            class="twig-form"
+                            hx-post=(format!("{base}/owner"))
+                            hx-target="#github-repo-mirror"
+                            hx-swap="outerHTML"
+                        {
+                            div class="twig-field" {
+                                label class="twig-label" for="mirror-owner" { "Owner" }
+                                select class="twig-input" name="owner" id="mirror-owner" {
+                                    @for option in owner_options(choices, &panel.owner) {
+                                        option value=(option) selected[option == panel.owner] { (option) }
+                                    }
+                                }
+                            }
+                            p class="twig-body-sm twig-ink-secondary" {
+                                "Your account is the default, and the organizations are those the token can see. "
+                                "Changing the owner does not move an existing mirror: the next push creates one "
+                                "under the new owner."
+                            }
+                            @if let Some(error) = &choices.organizations_error {
+                                p class="twig-body-sm twig-ink-secondary" { "The organizations could not be listed: " (error) }
+                            }
+                            div class="twig-form-actions" {
+                                button class="twig-btn twig-btn--primary" type="submit" { "Save owner" }
+                            }
+                        }
                     }
-                }
+                    @if panel.account.is_some() {
+                        div class="twig-form-actions" {
+                            @if panel.enabled {
+                                form
+                                    hx-post=(format!("{base}/remove"))
+                                    hx-target="#github-repo-mirror"
+                                    hx-swap="outerHTML"
+                                    hx-confirm=(format!(
+                                        "Delete {target} from GitHub and turn off mirroring of {}/{}? The GitHub repository and its history are deleted and cannot be undone.",
+                                        panel.namespace, panel.repo
+                                    ))
+                                {
+                                    button class="twig-btn twig-btn--ghost" type="submit" { "Remove mirror" }
+                                }
+                            } @else {
+                                form
+                                    hx-post=(format!("{base}/turn-on"))
+                                    hx-target="#github-repo-mirror"
+                                    hx-swap="outerHTML"
+                                {
+                                    button class="twig-btn twig-btn--primary" type="submit" { "Turn on mirroring" }
+                                }
+                            }
+                        }
+                    }
+                },
+            ))
+        }
+    }
+}
 
-                div class="twig-form-actions" {
-                    @if panel.enabled {
-                        form
-                            hx-post=(format!("{base}/remove"))
-                            hx-target="#github-repo-mirror"
-                            hx-swap="outerHTML"
-                            hx-confirm=(format!(
-                                "Delete {target} from GitHub and turn off mirroring of {}/{}? The GitHub repository and its history are deleted and cannot be undone.",
-                                panel.namespace, panel.repo
-                            ))
-                        {
-                            button class="twig-btn twig-btn--ghost" type="submit" { "Remove mirror" }
-                        }
-                    } @else {
-                        form
-                            hx-post=(format!("{base}/turn-on"))
-                            hx-target="#github-repo-mirror"
-                            hx-swap="outerHTML"
-                        {
-                            button class="twig-btn twig-btn--primary" type="submit" { "Turn on mirroring" }
-                        }
-                    }
+/// The last push of a repository, as the admin sees it.
+pub(super) fn result_text(enabled: bool, result: Option<&MirrorRepoStatus>) -> maud::Markup {
+    maud::html! {
+        @if !enabled {
+            "Mirror is off"
+        } @else {
+            @match result {
+                None => "Not mirrored yet",
+                Some(result) if result.succeeded => {
+                    "Mirrored"
+                    br;
+                    span class="twig-row-meta" { (result.mirrored_at) }
+                }
+                Some(result) => {
+                    "Failed: " (result.error)
+                    br;
+                    span class="twig-row-meta" { (result.mirrored_at) }
                 }
             }
         }
@@ -524,79 +603,93 @@ fn render_secrets(panel: &SecretsPanel) -> maud::Markup {
                     (render_error(error))
                 }
                 Ok(secrets) => {
-                    @if secrets.is_empty() {
-                        p class="twig-empty-body" { "No secrets are set on this mirror." }
-                    } @else {
-                        div class="twig-table-scroll" {
-                            table class="twig-table" {
-                                thead {
-                                    tr {
-                                        th scope="col" { "Name" }
-                                        th scope="col" { "Last set" }
-                                        th scope="col" { "Action" }
-                                    }
-                                }
-                                tbody {
-                                    @for secret in secrets {
-                                        tr {
-                                            td class="twig-data" { (secret.name) }
-                                            td class="twig-data" { (secret.updated_at) }
-                                            td {
-                                                form
-                                                    hx-post=(delete_action)
-                                                    hx-target="#github-repo-secrets"
-                                                    hx-swap="outerHTML"
-                                                    hx-confirm=(format!("Delete {} from {}?", secret.name, panel.target))
-                                                {
-                                                    input type="hidden" name="name" value=(secret.name);
-                                                    button class="twig-btn twig-btn--ghost" type="submit" { "Delete" }
+                    (split(
+                        maud::html! {
+                            @if secrets.is_empty() {
+                                p class="twig-empty-body" { "No secrets are set on this mirror." }
+                            } @else {
+                                div class="twig-table-scroll" {
+                                    table class="twig-table" {
+                                        thead {
+                                            tr {
+                                                th scope="col" { "Name" }
+                                                th scope="col" { "Last set" }
+                                            }
+                                        }
+                                        tbody {
+                                            @for secret in secrets {
+                                                tr {
+                                                    td class="twig-data" { (secret.name) }
+                                                    td class="twig-data" { (secret.updated_at) }
                                                 }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                    }
+                        },
+                        maud::html! {
+                            @if !secrets.is_empty() {
+                                form
+                                    class="twig-form"
+                                    hx-post=(delete_action)
+                                    hx-target="#github-repo-secrets"
+                                    hx-swap="outerHTML"
+                                    hx-confirm=(format!("Delete the chosen secret from {}?", panel.target))
+                                {
+                                    div class="twig-field" {
+                                        label class="twig-label" for="delete-secret-name" { "Delete a secret" }
+                                        select class="twig-input" name="name" id="delete-secret-name" {
+                                            @for secret in secrets {
+                                                option value=(secret.name) { (secret.name) }
+                                            }
+                                        }
+                                    }
+                                    div class="twig-form-actions" {
+                                        button class="twig-btn twig-btn--ghost" type="submit" { "Delete secret" }
+                                    }
+                                }
+                            }
 
-                    h3 class="twig-subsection" { "Set a secret" }
-                    form
-                        class="twig-form"
-                        hx-post=(action)
-                        hx-target="#github-repo-secrets"
-                        hx-swap="outerHTML"
-                    {
-                        div class="twig-field" {
-                            label class="twig-label" for="secret-name" { "Name" }
-                            input
-                                class="twig-input"
-                                type="text"
-                                name="name"
-                                id="secret-name"
-                                required
-                                autocomplete="off"
-                                spellcheck="false"
-                                placeholder="DEPLOY_KEY";
-                        }
-                        div class="twig-field" {
-                            label class="twig-label" for="secret-value" { "Value" }
-                            input
-                                class="twig-input"
-                                type="password"
-                                name="value"
-                                id="secret-value"
-                                required
-                                autocomplete="new-password"
-                                spellcheck="false";
-                        }
-                        p class="twig-body-sm twig-ink-secondary" {
-                            "A name that is already set gets the new value. Names use letters, digits "
-                            "and underscores."
-                        }
-                        div class="twig-form-actions" {
-                            button class="twig-btn twig-btn--primary" type="submit" { "Save secret" }
-                        }
-                    }
+                            form
+                                class="twig-form"
+                                hx-post=(action)
+                                hx-target="#github-repo-secrets"
+                                hx-swap="outerHTML"
+                            {
+                                div class="twig-field" {
+                                    label class="twig-label" for="secret-name" { "Set a secret" }
+                                    input
+                                        class="twig-input"
+                                        type="text"
+                                        name="name"
+                                        id="secret-name"
+                                        required
+                                        autocomplete="off"
+                                        spellcheck="false"
+                                        placeholder="DEPLOY_KEY";
+                                }
+                                div class="twig-field" {
+                                    label class="twig-label" for="secret-value" { "Value" }
+                                    input
+                                        class="twig-input"
+                                        type="password"
+                                        name="value"
+                                        id="secret-value"
+                                        required
+                                        autocomplete="new-password"
+                                        spellcheck="false";
+                                }
+                                p class="twig-body-sm twig-ink-secondary" {
+                                    "A name that is already set gets the new value. Names use letters, digits "
+                                    "and underscores."
+                                }
+                                div class="twig-form-actions" {
+                                    button class="twig-btn twig-btn--primary" type="submit" { "Save secret" }
+                                }
+                            }
+                        },
+                    ))
                 }
             }
         }

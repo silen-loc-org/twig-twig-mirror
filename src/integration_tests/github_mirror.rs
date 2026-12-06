@@ -1270,10 +1270,12 @@ async fn the_github_page_is_one_page_in_order_and_manages_mirrors_for_the_admin_
     let (status, body) = send(&app, get_with("/manage/github", Some(&admin_session))).await;
     assert_eq!(status, StatusCode::OK);
     let steps = [
+        "Current state",
         "1. GitHub account",
         "2. Repositories",
-        "4. Owner of every mirror",
-        "5. Secrets on every mirror",
+        "3. Bulk actions",
+        "Owner of every mirror",
+        "Secret on every mirror",
     ];
     let positions: Vec<usize> = steps
         .iter()
@@ -1292,26 +1294,23 @@ async fn the_github_page_is_one_page_in_order_and_manages_mirrors_for_the_admin_
         "private repositories are not listed: {body}"
     );
 
-    // Choosing a repository opens step 3 between the list and the secrets step.
+    // Manage opens the repository's own page, which is not the list page.
     let (status, body) = send(
         &app,
-        get_with("/manage/github?repo=acme%2Fsite", Some(&admin_session)),
+        get_with("/manage/github/repos/acme/site", Some(&admin_session)),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let chosen = body
-        .find("3. Mirror of acme/site")
-        .expect("step 3 is shown");
-    assert!(body.find("2. Repositories").unwrap() < chosen);
-    assert!(chosen < body.find("4. Owner of every mirror").unwrap());
+    assert!(body.contains("Mirror of acme/site"), "{body}");
+    assert!(body.contains("Current state"), "{body}");
+    assert!(body.contains("Actions"), "{body}");
     assert!(body.contains("octo/acme-site-mirror"), "{body}");
-
     let (status, body) = send(
         &app,
-        get_with("/manage/github?repo=acme%2Fsecret", Some(&admin_session)),
+        get_with("/manage/github/repos/acme/secret", Some(&admin_session)),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.contains("is not a public repository"), "{body}");
 
     // A secret cannot be set before the first mirror creates the GitHub repository.
@@ -1369,7 +1368,7 @@ async fn the_github_page_is_one_page_in_order_and_manages_mirrors_for_the_admin_
     // The owner is chosen from the account and the organizations the token can see.
     let (status, body) = send(
         &app,
-        get_with("/manage/github?repo=acme%2Fsite", Some(&admin_session)),
+        get_with("/manage/github/repos/acme/site", Some(&admin_session)),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1559,6 +1558,21 @@ async fn the_github_page_is_one_page_in_order_and_manages_mirrors_for_the_admin_
         "mirrors on the previous owner are not deleted"
     );
 
+    // The progress of the bulk actions is polled from its own address.
+    let (status, body) = send(
+        &app,
+        get_with("/manage/github/progress", Some(&admin_session)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("repositories done."), "{body}");
+    let (status, _) = send(
+        &app,
+        get_with("/manage/github/progress", Some(&ordinary_session)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     // The old Mirrors addresses lead to this page.
     let response = test::call_service(
         &app,
@@ -1575,7 +1589,7 @@ async fn the_github_page_is_one_page_in_order_and_manages_mirrors_for_the_admin_
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(
         location_of(&response).as_deref(),
-        Some("/manage/github?repo=acme%2Fsite")
+        Some("/manage/github/repos/acme/site")
     );
 
     let _ = std::fs::remove_dir_all(&root);

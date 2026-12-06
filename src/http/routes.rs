@@ -62,6 +62,8 @@ fn configure_tree_routes(cfg: &mut web::ServiceConfig) {
         .service(tree::pages::data_page)
         .service(tree::pages::data_rows)
         .service(tree::pages::github_mirror_page)
+        .service(tree::pages::github_mirror_progress)
+        .service(tree::pages::github_repo_page)
         .service(tree::pages::github_mirrors_redirect)
         .service(tree::pages::github_mirror_repo_redirect)
         .service(tree::pages::save_github_mirror_token)

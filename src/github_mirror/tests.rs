@@ -155,3 +155,39 @@ async fn push_copies_branches_and_tags_but_not_pull_refs_and_prunes_deletions() 
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn progress_counts_a_job_and_starts_again_once_it_has_ended() {
+    let mut progress = Progress::EMPTY;
+    progress.start(2);
+    assert!(progress.is_running());
+    progress.record(&Outcome::Mirrored {
+        github_repo: "octo/acme-site-mirror".to_string(),
+    });
+    progress.record(&Outcome::Failed("boom".to_string()));
+    progress.finish();
+
+    assert!(!progress.is_running());
+    assert_eq!(progress.total, 2);
+    assert_eq!(progress.done, 2);
+    assert_eq!(progress.mirrored, 1);
+    assert_eq!(progress.failed, 1);
+    assert_eq!(progress.skipped, 0);
+
+    progress.start(3);
+    assert_eq!((progress.total, progress.done, progress.failed), (3, 0, 0));
+}
+
+#[test]
+fn overlapping_jobs_share_one_count_until_the_last_one_ends() {
+    let mut progress = Progress::EMPTY;
+    progress.start(2);
+    progress.start(3);
+    assert_eq!(progress.total, 5);
+    progress.finish();
+    assert!(progress.is_running(), "one job is still running");
+    progress.record(&Outcome::Skipped("mirroring is off for this repository"));
+    progress.finish();
+    assert!(!progress.is_running());
+    assert_eq!((progress.total, progress.done, progress.skipped), (5, 1, 1));
+}
