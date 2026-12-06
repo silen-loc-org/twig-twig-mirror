@@ -25,6 +25,7 @@ sha2 = "0.10"
 toml = "1.1"
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 async-graphql = "8.0.0-rc.5"
+dryoc = { version = "2.1.0", default-features = false, features = ["alloc"] }
 
 [dependencies.actix-http]
 version = "3"

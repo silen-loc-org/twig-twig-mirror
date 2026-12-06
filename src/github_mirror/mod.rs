@@ -2,7 +2,8 @@
 //! the repository's branches and tags to a GitHub repository named
 //! `{namespace}-{repo}-mirror` under the account that owns the saved token. The
 //! push runs in the background, one mirror at a time, and never delays the push
-//! response. Private repositories are never mirrored.
+//! response. Private repositories are never mirrored. The module also sets and
+//! deletes the Actions secrets of a mirror.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -16,10 +17,11 @@ use crate::git::bare::{RepoHandle, get_repos_with_info, is_repo_private};
 
 mod api;
 mod push;
+mod secrets;
 #[cfg(test)]
 mod tests;
 
-pub use api::GitHubApi;
+pub use api::{GitHubApi, SecretSummary};
 
 /// Appended to the namespace and repository name to form the GitHub repository name.
 pub const MIRROR_SUFFIX: &str = "-mirror";
@@ -63,29 +65,51 @@ pub fn queue_after_push(
     });
 }
 
-/// Mirrors every public repository on the server, one after another, in the
-/// background. Returns how many were queued. Private repositories are left out.
-pub async fn queue_all(server: web::Data<config::Server>, db: Database) -> Result<usize, String> {
+/// A public repository, which is the only kind that is mirrored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicRepo {
+    pub namespace: String,
+    pub repo: String,
+}
+
+/// Lists every public repository on the server. Private repositories are left out.
+///
+/// # Errors
+///
+/// Returns an error when the namespaces cannot be read from the database.
+pub async fn public_repositories(
+    db: &Database,
+    project_root: &str,
+) -> Result<Vec<PublicRepo>, String> {
     let namespaces = db.get_all_namespaces_with_owners().await?;
-    let root = server.project_root().to_string();
-    let repos = tokio::task::spawn_blocking(move || {
+    let root = project_root.to_string();
+    tokio::task::spawn_blocking(move || {
         namespaces
             .into_iter()
             .flat_map(|(namespace, _owner)| {
                 get_repos_with_info(&root, &namespace.name)
                     .into_iter()
                     .filter(|repo| !repo.is_private)
-                    .map(move |repo| (namespace.name.clone(), repo.name))
+                    .map(move |repo| PublicRepo {
+                        namespace: namespace.name.clone(),
+                        repo: repo.name,
+                    })
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>()
     })
     .await
-    .map_err(|error| format!("Failed to list repositories: {error}"))?;
+    .map_err(|error| format!("Failed to list repositories: {error}"))
+}
+
+/// Mirrors every public repository on the server, one after another, in the
+/// background. Returns how many were queued. Private repositories are left out.
+pub async fn queue_all(server: web::Data<config::Server>, db: Database) -> Result<usize, String> {
+    let repos = public_repositories(&db, server.project_root()).await?;
 
     let queued = repos.len();
     actix_web::rt::spawn(async move {
-        for (namespace, repo) in repos {
+        for PublicRepo { namespace, repo } in repos {
             let Ok(_slot) = lane().acquire().await else {
                 return;
             };
@@ -93,6 +117,161 @@ pub async fn queue_all(server: web::Data<config::Server>, db: Database) -> Resul
         }
     });
     Ok(queued)
+}
+
+/// Whether `namespace/repo` is a public repository on this server. A missing or
+/// private repository is not.
+pub async fn is_public_repo(project_root: &str, namespace: &str, repo: &str) -> bool {
+    let (root, namespace, repo) = (
+        project_root.to_string(),
+        namespace.to_string(),
+        repo.to_string(),
+    );
+    tokio::task::spawn_blocking(move || {
+        if crate::git::reserved::validate_repo_name(&repo).is_err() {
+            return false;
+        }
+        let exists = crate::git::repo::checked_namespace_path(Path::new(&root), &namespace)
+            .is_ok_and(|directory| directory.join(&repo).is_dir());
+        exists && !is_repo_private(&root, &namespace, &repo)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// The secrets of a mirror repository, and the GitHub repository they belong to.
+pub struct MirrorSecrets {
+    /// `owner/name` of the GitHub repository.
+    pub target: String,
+    pub secrets: Vec<SecretSummary>,
+}
+
+/// Lists the Actions secret names of a repository's mirror, read with the shared token.
+///
+/// # Errors
+///
+/// Returns an error when no shared token is saved, or GitHub refuses the request.
+pub async fn list_mirror_secrets(
+    endpoints: &GithubEndpoints,
+    db: &Database,
+    namespace: &str,
+    repo: &str,
+) -> Result<MirrorSecrets, String> {
+    let target = MirrorTarget::load(endpoints, db, namespace, repo).await?;
+    let secrets = target
+        .api
+        .list_secrets(&target.token, &target.owner, &target.name)
+        .await?;
+    Ok(MirrorSecrets {
+        target: target.label(),
+        secrets,
+    })
+}
+
+/// Creates or replaces a secret on a repository's mirror. The value is sealed to the
+/// mirror's key before it is sent, and is never logged. Returns the GitHub repository.
+///
+/// # Errors
+///
+/// Returns an error when the name or value is refused, no shared token is saved, or
+/// GitHub refuses the request.
+pub async fn set_mirror_secret(
+    endpoints: &GithubEndpoints,
+    db: &Database,
+    namespace: &str,
+    repo: &str,
+    secret: &str,
+    value: &str,
+) -> Result<String, String> {
+    check_secret_name(secret)?;
+    if value.is_empty() {
+        return Err("Enter a value for the secret.".to_string());
+    }
+    let target = MirrorTarget::load(endpoints, db, namespace, repo).await?;
+    let key = target
+        .api
+        .public_key(&target.token, &target.owner, &target.name)
+        .await?;
+    let sealed = secrets::seal_secret(value, &key.key)?;
+    target
+        .api
+        .put_secret(
+            &target.token,
+            &target.owner,
+            &target.name,
+            secret,
+            &sealed,
+            &key.key_id,
+        )
+        .await?;
+    log::info!("Set GitHub secret {secret} on {}", target.label());
+    Ok(target.label())
+}
+
+/// Deletes a secret from a repository's mirror. Returns the GitHub repository.
+///
+/// # Errors
+///
+/// Returns an error when the name is refused, no shared token is saved, or GitHub
+/// refuses the request.
+pub async fn delete_mirror_secret(
+    endpoints: &GithubEndpoints,
+    db: &Database,
+    namespace: &str,
+    repo: &str,
+    secret: &str,
+) -> Result<String, String> {
+    check_secret_name(secret)?;
+    let target = MirrorTarget::load(endpoints, db, namespace, repo).await?;
+    target
+        .api
+        .delete_secret(&target.token, &target.owner, &target.name, secret)
+        .await?;
+    log::info!("Deleted GitHub secret {secret} from {}", target.label());
+    Ok(target.label())
+}
+
+fn check_secret_name(secret: &str) -> Result<(), String> {
+    if secrets::is_secret_name(secret) {
+        Ok(())
+    } else {
+        Err("A secret name uses only letters, digits and underscores, does not start with a digit, and does not start with GITHUB_.".to_string())
+    }
+}
+
+/// The GitHub repository a mirror pushes to, and the shared token that reaches it.
+struct MirrorTarget {
+    api: GitHubApi,
+    token: String,
+    owner: String,
+    name: String,
+}
+
+impl MirrorTarget {
+    async fn load(
+        endpoints: &GithubEndpoints,
+        db: &Database,
+        namespace: &str,
+        repo: &str,
+    ) -> Result<Self, String> {
+        let settings = db
+            .github_mirror_settings()
+            .await
+            .map_err(|error| format!("Failed to read the GitHub token: {error}"))?
+            .ok_or_else(|| {
+                "Save a GitHub token on the GitHub page before managing secrets.".to_string()
+            })?;
+        Ok(Self {
+            api: GitHubApi::new(&endpoints.api)?,
+            token: settings.token,
+            owner: settings.login,
+            name: mirror_name(namespace, repo)?,
+        })
+    }
+
+    fn label(&self) -> String {
+        format!("{}/{}", self.owner, self.name)
+    }
 }
 
 async fn mirror_and_log(

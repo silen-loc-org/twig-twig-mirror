@@ -17,6 +17,12 @@ The token must be allowed to create public repositories under its account and
 to push to them. A classic token with the `public_repo` scope does both. Check
 GitHub's documentation for the permissions a fine-grained token needs.
 
+To manage a mirror's secrets (see below), the token also needs permission to
+manage Actions secrets on the mirror repositories. For a fine-grained token that
+is the **Secrets** repository permission, with read and write access. For a
+classic token, GitHub's documentation asks for the `repo` scope for this, which
+`public_repo` alone does not give.
+
 Once the token is saved, every public repository is mirrored on its next push.
 **Turn off mirroring** deletes the saved token. Mirrors already on GitHub are
 left in place.
@@ -57,6 +63,32 @@ background, one at a time, the same way.
 mirrored: the GitHub repository name, whether the mirror succeeded, the error if
 it did not, and when it ran. Private repositories do not appear in this list.
 
+**Manage → Mirrors** lists every public repository with its mirror's GitHub
+repository name and the same last result. Open a repository there to manage its
+secrets.
+
+## Secrets on a mirror
+
+A mirror's secrets are GitHub Actions secrets on the mirror repository, so
+workflows that run on the mirror on GitHub can read them. Set them from
+**Manage → Mirrors**: open a repository, enter a name and a value, and choose
+**Save secret**. Saving a name that already exists replaces its value.
+**Delete** removes a secret from the mirror on GitHub.
+
+- Twig never stores a secret's value. It seals the value to the mirror's public
+  key, which is how GitHub requires secrets to be sent, and sends only the
+  ciphertext. The value is not shown again, not even to the administrator who
+  set it, and it cannot be read back from Twig.
+- A name uses letters, digits and underscores, does not start with a digit, and
+  does not start with `GITHUB_`, which GitHub reserves. A value can be up to
+  48 KB.
+- Secrets are set with the shared token, so they belong to the GitHub account of
+  that token. They can be managed only for public repositories, because only
+  those are mirrored.
+- The mirror repository is created on GitHub the first time its repository is
+  mirrored. Until then, setting a secret reports that the mirror is not on GitHub
+  yet.
+
 ## Things to know
 
 - A mirror is a copy of Twig, so it is overwritten on each push. If a GitHub
@@ -73,3 +105,5 @@ it did not, and when it ran. Private repositories do not appear in this list.
 - The token is sent only to `api.github.com` and `github.com`, over HTTPS. It
   is never placed in a command line or a remote URL, so other users on the host
   cannot read it from the process list.
+- Anyone with the token can read and change the mirror's secrets on GitHub.
+  Revoke the token on GitHub if it should no longer have that access.

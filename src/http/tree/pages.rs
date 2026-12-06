@@ -20,6 +20,7 @@ struct NamespacePageData {
 
 mod data;
 mod github_mirror;
+mod github_mirrors;
 mod hub;
 mod namespaces;
 mod repositories;
@@ -30,6 +31,10 @@ pub use data::{data_page, data_rows};
 pub use github_mirror::{
     github_mirror_page, mirror_all_github_repos, remove_github_mirror_token,
     save_github_mirror_token,
+};
+pub use github_mirrors::{
+    delete_github_mirror_secret, github_mirror_secrets_page, github_mirrors_page,
+    set_github_mirror_secret,
 };
 pub(crate) use hub::{render_tree_hub, tree_page};
 pub use namespaces::{namespace_settings_page, namespaces_page};
