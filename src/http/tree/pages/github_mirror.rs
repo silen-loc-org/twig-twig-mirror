@@ -1,13 +1,15 @@
-//! The GitHub page for the admin, in four steps from top to bottom:
+//! The GitHub page for the admin. Each part shows its current state beside the actions
+//! on it, from top to bottom:
 //!
+//! - the overview: how the mirrors stand, and the progress of the last bulk action,
 //! 1. the GitHub account the mirrors are pushed with (the token),
-//! 2. the public repositories, searched and shown a page at a time,
-//! 3. the mirror of the repository chosen in step 2, and the secrets on it,
-//! 4. one secret set on every mirror that is on.
+//! 2. the public repositories, searched and shown a page at a time. Manage opens the
+//!    repository's own page, where its mirror and its secrets are managed,
+//! 3. the bulk actions: one owner, and one secret, for every mirror.
 //!
 //! The token is never rendered, and a secret value is never read back.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use actix_web::{HttpRequest, HttpResponse, get, post, web};
 use serde::Deserialize;
@@ -15,11 +17,11 @@ use serde::Deserialize;
 use crate::auth::TwigContext;
 use crate::config;
 use crate::db::github_mirror::MirrorRepoStatus;
-use crate::github_mirror::{self, MirrorSecretResult, OwnerChoices, PublicRepo};
+use crate::github_mirror::{self, MirrorSecretResult, OwnerChoices, Progress, PublicRepo};
 use crate::http::view::{render_error, render_layout, render_success};
 
 use super::data::require_admin;
-use super::github_mirror_repo::{OwnerForm, SecretForm, owner_options, selected_section};
+use super::github_mirror_repo::{OwnerForm, SecretForm, owner_options, result_text, split};
 use super::render_tree_hub;
 
 /// Repositories shown on one page of step 2.
@@ -30,16 +32,13 @@ pub struct TokenForm {
     token: String,
 }
 
-/// The query of the page: a search, the page of results, and the repository chosen in
-/// step 2. Every field is optional.
+/// The query of the page: a search and the page of results. Both fields are optional.
 #[derive(Deserialize, Default)]
 pub struct PageQuery {
     #[serde(default)]
     q: String,
     #[serde(default)]
     page: usize,
-    #[serde(default)]
-    repo: String,
 }
 
 /// The result of the last change in step 1.
@@ -50,7 +49,7 @@ enum AccountNotice {
     Failed(String),
 }
 
-/// The result of setting a secret on every mirror, shown in step 4.
+/// The result of setting a secret on every mirror, in step 3.
 enum AllNotice {
     Set {
         name: String,
@@ -60,9 +59,42 @@ enum AllNotice {
     Failed(String),
 }
 
+/// The result of setting the owner of every mirror, in step 3.
+enum AllOwnerNotice {
+    Set { owner: String, changed: usize },
+    Failed(String),
+}
+
 struct AccountState {
     login: Option<String>,
     notice: Option<AccountNotice>,
+}
+
+/// How the public repositories' mirrors stand, for the overview and the bulk actions.
+#[derive(Default)]
+struct Summary {
+    /// Public repositories.
+    public: usize,
+    /// Repositories whose mirror is on.
+    on: usize,
+    /// Mirrors that are on, whose last push succeeded.
+    mirrored: usize,
+    /// Mirrors that are on, whose last push failed.
+    failed: usize,
+    /// Mirrors that are on, and have not been pushed yet.
+    waiting: usize,
+    /// The owner of the mirrors, with how many repositories each owner has.
+    owners: Vec<(String, usize)>,
+}
+
+/// Everything the bulk actions of step 3 show.
+struct BulkState {
+    summary: Summary,
+    has_token: bool,
+    /// The owners to choose from, when a token is saved.
+    owners: Option<OwnerChoices>,
+    owner_notice: Option<AllOwnerNotice>,
+    secret_notice: Option<AllNotice>,
 }
 
 /// One row of step 2.
@@ -85,26 +117,6 @@ struct RepoList {
     /// Every public repository, before the search.
     total: usize,
     rows: Vec<RepoRow>,
-    /// The repository chosen in step 3, kept when the search changes.
-    selected: String,
-}
-
-/// The result of setting the owner of every mirror, shown in step 4.
-enum AllOwnerNotice {
-    Set { owner: String, changed: usize },
-    Failed(String),
-}
-
-struct AllState {
-    /// Public repositories whose mirror is on, which a secret would be set on.
-    mirrors_on: usize,
-    /// Every public repository, which an owner change applies to.
-    public_count: usize,
-    has_token: bool,
-    /// The owners to choose from, when a token is saved.
-    owners: Option<OwnerChoices>,
-    notice: Option<AllNotice>,
-    owner_notice: Option<AllOwnerNotice>,
 }
 
 #[get("/manage/github")]
@@ -126,19 +138,17 @@ pub async fn github_mirror_page(
         Ok(list) => list,
         Err(error) => return internal(&error),
     };
-    let all = match load_all(&server, &auth_state, None).await {
-        Ok(all) => all,
+    let bulk = match load_bulk(&server, &auth_state).await {
+        Ok(bulk) => bulk,
         Err(error) => return internal(&error),
     };
-    let selected = selected_section(&server, &auth_state, &query.repo).await;
 
     let content = maud::html! {
         (render_tree_hub(server.is_test_user(&username), true, true, Some("github")))
+        (render_overview(&bulk.summary, account.login.as_deref()))
         (render_account(&account))
         (render_repositories(&list))
-        (selected)
-        (render_all_owner(&all))
-        (render_all(&all))
+        (render_bulk(&bulk))
     };
     HttpResponse::Ok()
         .content_type("text/html")
@@ -153,13 +163,31 @@ pub async fn github_mirrors_redirect() -> HttpResponse {
         .finish()
 }
 
-/// A repository's page on the old Mirrors page leads to its step on this page.
+/// A repository's page on the old Mirrors page leads to its own page.
 #[get("/manage/github/mirrors/{namespace}/{repo}")]
 pub async fn github_mirror_repo_redirect(path: web::Path<(String, String)>) -> HttpResponse {
     let (namespace, repo) = path.into_inner();
     HttpResponse::Found()
-        .insert_header(("Location", page_href("", 1, &format!("{namespace}/{repo}"))))
+        .insert_header((
+            "Location",
+            format!("/manage/github/repos/{namespace}/{repo}"),
+        ))
         .finish()
+}
+
+/// The progress of the bulk actions, polled while a job runs.
+#[get("/manage/github/progress")]
+pub async fn github_mirror_progress(
+    req: HttpRequest,
+    server: web::Data<config::Server>,
+    auth_state: web::Data<TwigContext>,
+) -> HttpResponse {
+    if let Err(response) = require_admin(&req, &server, &auth_state).await {
+        return response;
+    }
+    HttpResponse::Ok()
+        .content_type("text/html")
+        .body(render_progress(&github_mirror::progress(), false).into_string())
 }
 
 #[post("/manage/github/token")]
@@ -207,7 +235,16 @@ pub async fn mirror_all_github_repos(
             AccountNotice::Failed("Database error".to_string())
         }
     };
-    account_response(&auth_state, Some(notice)).await
+    match load_account(&auth_state, Some(notice)).await {
+        Ok(state) => HttpResponse::Ok().content_type("text/html").body(
+            maud::html! {
+                (render_account(&state))
+                (render_progress(&github_mirror::progress(), true))
+            }
+            .into_string(),
+        ),
+        Err(error) => internal(&error),
+    }
 }
 
 #[post("/manage/github/token/delete")]
@@ -229,7 +266,7 @@ pub async fn remove_github_mirror_token(
     account_response(&auth_state, Some(notice)).await
 }
 
-/// Sets one secret on every mirror that is on, from step 4. Each value is sealed to
+/// Sets one secret on every mirror that is on, from step 3. Each value is sealed to
 /// each mirror's own key.
 #[post("/manage/github/secrets")]
 pub async fn set_github_mirror_secret_on_all(
@@ -260,10 +297,13 @@ pub async fn set_github_mirror_secret_on_all(
         },
         Err(error) => AllNotice::Failed(error),
     };
-    match load_all(&server, &auth_state, Some(notice)).await {
-        Ok(state) => HttpResponse::Ok()
-            .content_type("text/html")
-            .body(render_all(&state).into_string()),
+    match load_bulk(&server, &auth_state).await {
+        Ok(mut state) => {
+            state.secret_notice = Some(notice);
+            HttpResponse::Ok()
+                .content_type("text/html")
+                .body(render_bulk_secrets(&state).into_string())
+        }
         Err(error) => internal(&error),
     }
 }
@@ -377,44 +417,73 @@ async fn load_repo_list(
         matches: matching.len(),
         total: repos.len(),
         rows,
-        selected: query.repo.clone(),
     })
 }
 
-/// Step 4: whether a token is saved, and how many mirrors would get a secret.
-async fn load_all(
+/// How the public repositories' mirrors stand now.
+async fn load_summary(
     server: &config::Server,
     auth_state: &web::Data<TwigContext>,
-    notice: Option<AllNotice>,
-) -> Result<AllState, String> {
+    login: Option<&str>,
+) -> Result<Summary, String> {
     let db = auth_state.db();
-    let has_token = load_account(auth_state, None).await?.login.is_some();
-    let mut mirrors_on = 0;
-    let mut public_count = 0;
-    let mut owners = None;
-    if has_token {
-        let repos = github_mirror::public_repositories(db, server.project_root()).await?;
-        public_count = repos.len();
-        for repo in repos {
-            if db.github_mirror_repo_settings(&repo.repo_id).await?.enabled {
-                mirrors_on += 1;
-            }
+    let repos = github_mirror::public_repositories(db, server.project_root()).await?;
+    let results: HashMap<(String, String), MirrorRepoStatus> = db
+        .list_github_mirror_results()
+        .await?
+        .into_iter()
+        .map(|result| ((result.namespace.clone(), result.repo.clone()), result))
+        .collect();
+
+    let mut summary = Summary {
+        public: repos.len(),
+        ..Summary::default()
+    };
+    let mut owners: BTreeMap<String, usize> = BTreeMap::new();
+    for repo in &repos {
+        let chosen = db.github_mirror_repo_settings(&repo.repo_id).await?;
+        if let Some(owner) = chosen.owner.clone().or_else(|| login.map(str::to_string)) {
+            *owners.entry(owner).or_default() += 1;
         }
-        owners = match github_mirror::owner_choices(server.github(), db).await {
+        if !chosen.enabled {
+            continue;
+        }
+        summary.on += 1;
+        match results.get(&(repo.namespace.clone(), repo.repo.clone())) {
+            None => summary.waiting += 1,
+            Some(result) if result.succeeded => summary.mirrored += 1,
+            Some(_) => summary.failed += 1,
+        }
+    }
+    summary.owners = owners.into_iter().collect();
+    Ok(summary)
+}
+
+/// The bulk actions of step 3: the summary, and the owners to choose from when a token
+/// is saved.
+async fn load_bulk(
+    server: &config::Server,
+    auth_state: &web::Data<TwigContext>,
+) -> Result<BulkState, String> {
+    let login = load_account(auth_state, None).await?.login;
+    let summary = load_summary(server, auth_state, login.as_deref()).await?;
+    let has_token = login.is_some();
+    let owners = match login {
+        Some(_) => match github_mirror::owner_choices(server.github(), auth_state.db()).await {
             Ok(choices) => Some(choices),
             Err(error) => {
                 log::error!("Failed to list GitHub mirror owners: {error}");
                 None
             }
-        };
-    }
-    Ok(AllState {
-        mirrors_on,
-        public_count,
+        },
+        None => None,
+    };
+    Ok(BulkState {
+        summary,
         has_token,
         owners,
-        notice,
         owner_notice: None,
+        secret_notice: None,
     })
 }
 
@@ -443,19 +512,23 @@ pub async fn set_github_mirror_owner_on_all(
             }
             Err(error) => AllOwnerNotice::Failed(error),
         };
-    match load_all(&server, &auth_state, None).await {
+    match load_bulk(&server, &auth_state).await {
         Ok(mut state) => {
             state.owner_notice = Some(owner_notice);
-            HttpResponse::Ok()
-                .content_type("text/html")
-                .body(render_all_owner(&state).into_string())
+            HttpResponse::Ok().content_type("text/html").body(
+                maud::html! {
+                    (render_bulk_owner(&state))
+                    (render_progress(&github_mirror::progress(), true))
+                }
+                .into_string(),
+            )
         }
         Err(error) => internal(&error),
     }
 }
 
-/// The address of the page for a search, a page of results and a chosen repository.
-fn page_href(query: &str, page: usize, repo: &str) -> String {
+/// The address of the page for a search and a page of results.
+fn page_href(query: &str, page: usize) -> String {
     let mut url = reqwest::Url::parse("https://twig.invalid/manage/github").expect("a fixed URL");
     {
         let mut pairs = url.query_pairs_mut();
@@ -465,13 +538,97 @@ fn page_href(query: &str, page: usize, repo: &str) -> String {
         if page > 1 {
             pairs.append_pair("page", &page.to_string());
         }
-        if !repo.is_empty() {
-            pairs.append_pair("repo", repo);
-        }
     }
     match url.query().filter(|query| !query.is_empty()) {
         Some(query) => format!("/manage/github?{query}"),
         None => "/manage/github".to_string(),
+    }
+}
+
+/// The progress of the bulk actions. While a job runs, it polls for the next state.
+pub(super) fn render_progress(progress: &Progress, out_of_band: bool) -> maud::Markup {
+    let running = progress.is_running();
+    maud::html! {
+        div
+            id="github-progress"
+            class="twig-stack twig-stack--tight"
+            hx-get=[running.then_some("/manage/github/progress")]
+            hx-trigger=[running.then_some("every 2s")]
+            hx-swap=[running.then_some("outerHTML")]
+            hx-swap-oob=[out_of_band.then_some("true")]
+        {
+            @if running {
+                p class="twig-body-sm" {
+                    "Running: " (progress.done) " of " (progress.total) " repositories done."
+                }
+            } @else if progress.total == 0 {
+                p class="twig-body-sm twig-ink-secondary" {
+                    "No bulk action has run since the server started."
+                }
+            } @else {
+                p class="twig-body-sm" {
+                    "Last bulk action finished: " (progress.done) " of " (progress.total) " repositories done."
+                }
+            }
+            @if progress.total > 0 {
+                progress class="twig-progress" max=(progress.total) value=(progress.done) aria-label="Repositories done" {}
+                p class="twig-row-meta" {
+                    (progress.mirrored) " mirrored, " (progress.failed) " failed, " (progress.skipped) " skipped."
+                }
+            }
+        }
+    }
+}
+
+fn render_overview(summary: &Summary, login: Option<&str>) -> maud::Markup {
+    let off = summary.public - summary.on;
+    let owners = summary
+        .owners
+        .iter()
+        .map(|(owner, count)| format!("{owner} ({count})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    maud::html! {
+        section id="github-overview" class="twig-panel" aria-labelledby="github-overview-heading" {
+            header class="twig-panel-head" {
+                h1 class="twig-eyebrow" id="github-overview-heading" { "Current state" }
+                p class="twig-row-meta" {
+                    "How the public repositories are mirrored, and the progress of the last bulk action."
+                }
+            }
+            div class="twig-panel-body twig-stack" {
+                @if summary.public == 0 {
+                    p class="twig-empty-body" { "There are no public repositories." }
+                } @else {
+                    div class="twig-field" {
+                        span class="twig-label" { "Repositories" }
+                        p class="twig-body" {
+                            (summary.public) " public, " (summary.on) " with mirroring on, " (off) " off."
+                        }
+                    }
+                    @if login.is_some() {
+                        div class="twig-field" {
+                            span class="twig-label" { "Mirrors" }
+                            p class="twig-body" {
+                                (summary.mirrored) " mirrored, " (summary.failed) " failed, "
+                                (summary.waiting) " not mirrored yet."
+                            }
+                        }
+                        @if !owners.is_empty() {
+                            div class="twig-field" {
+                                span class="twig-label" { "Owners" }
+                                p class="twig-body twig-break" { (owners) }
+                            }
+                        }
+                    } @else {
+                        p class="twig-body-sm twig-ink-secondary" {
+                            "Mirroring is off, because no GitHub token is saved."
+                        }
+                    }
+                }
+                (render_progress(&github_mirror::progress(), false))
+            }
+        }
     }
 }
 
@@ -488,73 +645,76 @@ fn render_account(state: &AccountState) -> maud::Markup {
                 p class="twig-row-meta" {
                     "Mirrors are pushed with this token. After a push to Twig, a public repository "
                     "is pushed to its mirror on GitHub, named {namespace}-{repo}-mirror under the "
-                    "owner chosen for it in step 3. Private repositories are never mirrored."
+                    "owner chosen for it. Private repositories are never mirrored."
                 }
             }
             div class="twig-panel-body twig-stack" {
                 @if let Some(notice) = &state.notice {
                     (render_account_notice(notice))
                 }
-
-                div class="twig-field" {
-                    span class="twig-label" { "Status" }
-                    @match &state.login {
-                        Some(login) => {
-                            p class="twig-body twig-break" { "Mirroring is on, as " (login) "." }
+                (split(
+                    maud::html! {
+                        div class="twig-field" {
+                            span class="twig-label" { "Status" }
+                            @match &state.login {
+                                Some(login) => {
+                                    p class="twig-body twig-break" { "Mirroring is on, as " (login) "." }
+                                }
+                                None => {
+                                    p class="twig-body twig-ink-tertiary" { "Off. Save a token to start mirroring." }
+                                }
+                            }
                         }
-                        None => {
-                            p class="twig-body twig-ink-tertiary" { "Off. Save a token to start mirroring." }
-                        }
-                    }
-                }
-
-                form
-                    class="twig-form"
-                    hx-post="/manage/github/token"
-                    hx-target="#github-account"
-                    hx-swap="outerHTML"
-                {
-                    div class="twig-field" {
-                        label class="twig-label" for="github-token" { "GitHub token" }
-                        input
-                            class="twig-input"
-                            type="password"
-                            name="token"
-                            id="github-token"
-                            required
-                            autocomplete="off"
-                            spellcheck="false"
-                            placeholder=(placeholder);
-                    }
-                    p class="twig-body-sm twig-ink-secondary" {
-                        "The token must be able to create public repositories and push their contents, "
-                        "and to manage their secrets and delete them. It is stored on this server and "
-                        "is never shown again."
-                    }
-                    div class="twig-form-actions" {
-                        button class="twig-btn twig-btn--primary" type="submit" { "Save token" }
-                    }
-                }
-
-                @if state.login.is_some() {
-                    div class="twig-form-actions" {
+                    },
+                    maud::html! {
                         form
-                            hx-post="/manage/github/mirror-all"
+                            class="twig-form"
+                            hx-post="/manage/github/token"
                             hx-target="#github-account"
                             hx-swap="outerHTML"
                         {
-                            button class="twig-btn twig-btn--ghost" type="submit" { "Mirror all public repositories now" }
+                            div class="twig-field" {
+                                label class="twig-label" for="github-token" { "GitHub token" }
+                                input
+                                    class="twig-input"
+                                    type="password"
+                                    name="token"
+                                    id="github-token"
+                                    required
+                                    autocomplete="off"
+                                    spellcheck="false"
+                                    placeholder=(placeholder);
+                            }
+                            p class="twig-body-sm twig-ink-secondary" {
+                                "The token must be able to create public repositories and push their contents, "
+                                "and to manage their secrets and delete them. It is stored on this server and "
+                                "is never shown again."
+                            }
+                            div class="twig-form-actions" {
+                                button class="twig-btn twig-btn--primary" type="submit" { "Save token" }
+                            }
                         }
-                        form
-                            hx-post="/manage/github/token/delete"
-                            hx-target="#github-account"
-                            hx-swap="outerHTML"
-                            hx-confirm="Turn off GitHub mirroring? The saved token will be deleted."
-                        {
-                            button class="twig-btn twig-btn--ghost" type="submit" { "Turn off mirroring" }
+                        @if state.login.is_some() {
+                            div class="twig-form-actions" {
+                                form
+                                    hx-post="/manage/github/mirror-all"
+                                    hx-target="#github-account"
+                                    hx-swap="outerHTML"
+                                {
+                                    button class="twig-btn twig-btn--ghost" type="submit" { "Mirror all public repositories now" }
+                                }
+                                form
+                                    hx-post="/manage/github/token/delete"
+                                    hx-target="#github-account"
+                                    hx-swap="outerHTML"
+                                    hx-confirm="Turn off GitHub mirroring? The saved token will be deleted."
+                                {
+                                    button class="twig-btn twig-btn--ghost" type="submit" { "Turn off mirroring" }
+                                }
+                            }
                         }
-                    }
-                }
+                    },
+                ))
             }
         }
     }
@@ -580,39 +740,44 @@ fn render_repositories(list: &RepoList) -> maud::Markup {
             header class="twig-panel-head" {
                 h1 class="twig-eyebrow" id="github-repositories-heading" { "2. Repositories" }
                 p class="twig-row-meta" {
-                    "Public repositories and their mirrors. Search for one, then choose Manage to set "
-                    "its owner, turn its mirror on or off, and set its secrets."
+                    "Public repositories and their mirrors. Choose Manage on one to set its owner, "
+                    "turn its mirror on or off, and set its secrets."
                 }
             }
             div class="twig-panel-body twig-stack" {
-                form class="twig-search" role="search" method="get" action="/manage/github" {
-                    input
-                        class="twig-input"
-                        type="search"
-                        name="q"
-                        value=(list.query)
-                        placeholder="Search by namespace or repository"
-                        aria-label="Search repositories"
-                        autocomplete="off";
-                    @if !list.selected.is_empty() {
-                        input type="hidden" name="repo" value=(list.selected);
-                    }
-                    button class="twig-btn twig-btn--ghost" type="submit" { "Search" }
-                    @if !list.query.is_empty() {
-                        a class="twig-btn twig-btn--ghost" href=(page_href("", 1, &list.selected)) { "Clear" }
-                    }
-                }
+                (split(
+                    maud::html! {
+                        @if list.total == 0 {
+                            p class="twig-empty-body" { "There are no public repositories." }
+                        } @else if list.matches == 0 {
+                            p class="twig-empty-body" { "No repository matches \"" (list.query) "\"." }
+                        } @else {
+                            p class="twig-row-meta" {
+                                "Showing " (list.rows.len()) " of " (list.matches) " matching repositories"
+                                @if list.matches != list.total { " (" (list.total) " public in all)" }
+                                "."
+                            }
+                        }
+                    },
+                    maud::html! {
+                        form class="twig-search" role="search" method="get" action="/manage/github" {
+                            input
+                                class="twig-input"
+                                type="search"
+                                name="q"
+                                value=(list.query)
+                                placeholder="Search by namespace or repository"
+                                aria-label="Search repositories"
+                                autocomplete="off";
+                            button class="twig-btn twig-btn--ghost" type="submit" { "Search" }
+                            @if !list.query.is_empty() {
+                                a class="twig-btn twig-btn--ghost" href=(page_href("", 1)) { "Clear" }
+                            }
+                        }
+                    },
+                ))
 
-                @if list.total == 0 {
-                    p class="twig-empty-body" { "There are no public repositories." }
-                } @else if list.matches == 0 {
-                    p class="twig-empty-body" { "No repository matches \"" (list.query) "\"." }
-                } @else {
-                    p class="twig-row-meta" {
-                        "Showing " (list.rows.len()) " of " (list.matches) " matching repositories"
-                        @if list.matches != list.total { " (" (list.total) " public in all)" }
-                        "."
-                    }
+                @if list.total > 0 && list.matches > 0 {
                     div class="twig-table-scroll" {
                         table class="twig-table" {
                             thead {
@@ -633,10 +798,10 @@ fn render_repositories(list: &RepoList) -> maud::Markup {
                                             @if row.target.is_empty() { "—" } @else { (row.target) }
                                         }
                                         td { (if row.enabled { "On" } else { "Off" }) }
-                                        td { (result_text(row)) }
+                                        td { (result_text(row.enabled, row.result.as_ref())) }
                                         td {
                                             a class="twig-btn twig-btn--ghost"
-                                                href=(page_href(&list.query, list.page, &key)) {
+                                                href=(format!("/manage/github/repos/{key}")) {
                                                 "Manage"
                                             }
                                         }
@@ -649,12 +814,12 @@ fn render_repositories(list: &RepoList) -> maud::Markup {
                         nav class="twig-search" aria-label="Repository pages" {
                             @if list.page > 1 {
                                 a class="twig-btn twig-btn--ghost"
-                                    href=(page_href(&list.query, list.page - 1, &list.selected)) { "Previous" }
+                                    href=(page_href(&list.query, list.page - 1)) { "Previous" }
                             }
                             span class="twig-row-meta" { "Page " (list.page) " of " (list.pages) }
                             @if list.page < list.pages {
                                 a class="twig-btn twig-btn--ghost"
-                                    href=(page_href(&list.query, list.page + 1, &list.selected)) { "Next" }
+                                    href=(page_href(&list.query, list.page + 1)) { "Next" }
                             }
                         }
                     }
@@ -664,74 +829,86 @@ fn render_repositories(list: &RepoList) -> maud::Markup {
     }
 }
 
-fn result_text(row: &RepoRow) -> maud::Markup {
+fn render_bulk(state: &BulkState) -> maud::Markup {
     maud::html! {
-        @if !row.enabled {
-            "Mirror is off"
-        } @else {
-            @match &row.result {
-                None => "Not mirrored yet",
-                Some(result) if result.succeeded => {
-                    "Mirrored"
-                    br;
-                    span class="twig-row-meta" { (result.mirrored_at) }
-                }
-                Some(result) => {
-                    "Failed: " (result.error)
-                    br;
-                    span class="twig-row-meta" { (result.mirrored_at) }
-                }
-            }
-        }
-    }
-}
-
-fn render_all_owner(state: &AllState) -> maud::Markup {
-    maud::html! {
-        section id="github-all-owner" class="twig-panel" aria-labelledby="github-all-owner-heading" {
+        section id="github-bulk" class="twig-panel" aria-labelledby="github-bulk-heading" {
             header class="twig-panel-head" {
-                h1 class="twig-eyebrow" id="github-all-owner-heading" { "4. Owner of every mirror" }
+                h1 class="twig-eyebrow" id="github-bulk-heading" { "3. Bulk actions" }
                 p class="twig-row-meta" {
-                    "Moves every public repository to one owner: its mirror is pushed there now, and the "
-                    "next push uses it. Mirrors already on another owner are not deleted. Remove them in "
-                    "step 3 when they are no longer wanted."
+                    "Each action applies to every public repository at once. Private repositories are never changed."
                 }
             }
             div class="twig-panel-body twig-stack" {
-                @if let Some(notice) = &state.owner_notice {
-                    (render_all_owner_notice(notice))
+                (render_bulk_owner(state))
+                (render_bulk_secrets(state))
+            }
+        }
+    }
+}
+
+fn render_bulk_owner(state: &BulkState) -> maud::Markup {
+    let total = state.summary.public;
+    maud::html! {
+        div id="github-bulk-owner" class="twig-stack" {
+            h2 class="twig-subsection" { "Owner of every mirror" }
+            p class="twig-row-meta" {
+                "Moves every public repository to one owner: its mirror is pushed there now, and the "
+                "next push uses it. Mirrors already on another owner are not deleted. Remove them on "
+                "the repository's page when they are no longer wanted."
+            }
+            @if let Some(notice) = &state.owner_notice {
+                (render_all_owner_notice(notice))
+            }
+            @if !state.has_token {
+                p class="twig-body-sm twig-ink-secondary" {
+                    "Save a GitHub token in step 1 first."
                 }
-                @if !state.has_token {
-                    p class="twig-body-sm twig-ink-secondary" {
-                        "Save a GitHub token in step 1 first."
-                    }
-                } @else if let Some(choices) = &state.owners {
-                    form
-                        class="twig-form"
-                        hx-post="/manage/github/owner"
-                        hx-target="#github-all-owner"
-                        hx-swap="outerHTML"
-                        hx-confirm=(format!(
-                            "Set the owner of all {} public repositories to the chosen owner and mirror them there now?",
-                            state.public_count
-                        ))
-                    {
+            } @else if let Some(choices) = &state.owners {
+                (split(
+                    maud::html! {
                         div class="twig-field" {
-                            label class="twig-label" for="all-owner" { "Owner" }
-                            select class="twig-input" name="owner" id="all-owner" {
-                                @for option in owner_options(choices, &choices.account) {
-                                    option value=(option) { (option) }
+                            span class="twig-label" { "Owners" }
+                            @if state.summary.owners.is_empty() {
+                                p class="twig-body twig-ink-tertiary" { "There are no public repositories." }
+                            } @else {
+                                ul class="twig-stack twig-stack--tight" {
+                                    @for (owner, count) in &state.summary.owners {
+                                        li class="twig-body-sm" {
+                                            code class="twig-data" { (owner) }
+                                            " owns " (count) " of " (total) " repositories"
+                                        }
+                                    }
                                 }
                             }
                         }
-                        @if let Some(error) = &choices.organizations_error {
-                            p class="twig-body-sm twig-ink-secondary" { "The organizations could not be listed: " (error) }
+                    },
+                    maud::html! {
+                        form
+                            class="twig-form"
+                            hx-post="/manage/github/owner"
+                            hx-target="#github-bulk-owner"
+                            hx-swap="outerHTML"
+                            hx-confirm=(format!(
+                                "Set the owner of all {total} public repositories to the chosen owner and mirror them there now?"
+                            ))
+                        {
+                            div class="twig-field" {
+                                label class="twig-label" for="all-owner" { "Owner" }
+                                select class="twig-input" name="owner" id="all-owner" {
+                                    @for option in owner_options(choices, &choices.account) {
+                                        option value=(option) { (option) }
+                                    }
+                                }
+                            }
+                            @if let Some(error) = &choices.organizations_error {
+                                p class="twig-body-sm twig-ink-secondary" { "The organizations could not be listed: " (error) }
+                            }
+                            div class="twig-form-actions" {
+                                button class="twig-btn twig-btn--primary" type="submit" { "Set owner on all mirrors" }
+                            }
                         }
-                        div class="twig-form-actions" {
-                            button class="twig-btn twig-btn--primary" type="submit" { "Set owner on all mirrors" }
-                        }
-                    }
-                }
+                    },
+                ))
             }
         }
     }
@@ -746,66 +923,78 @@ fn render_all_owner_notice(notice: &AllOwnerNotice) -> maud::Markup {
     }
 }
 
-fn render_all(state: &AllState) -> maud::Markup {
+fn render_bulk_secrets(state: &BulkState) -> maud::Markup {
+    let on = state.summary.on;
+    let off = state.summary.public - on;
     maud::html! {
-        section id="github-all-secrets" class="twig-panel" aria-labelledby="github-all-secrets-heading" {
-            header class="twig-panel-head" {
-                h1 class="twig-eyebrow" id="github-all-secrets-heading" { "5. Secrets on every mirror" }
-                p class="twig-row-meta" {
-                    "Sets one secret on the mirror of every public repository whose mirror is on. Each "
-                    "value is sealed to that mirror's own key and is never shown again."
-                }
+        div id="github-bulk-secrets" class="twig-stack" {
+            h2 class="twig-subsection" { "Secret on every mirror" }
+            p class="twig-row-meta" {
+                "Sets one secret on the mirror of every public repository whose mirror is on. Each "
+                "value is sealed to that mirror's own key and is never shown again."
             }
-            div class="twig-panel-body twig-stack" {
-                @if let Some(notice) = &state.notice {
-                    (render_all_notice(notice))
+            @if let Some(notice) = &state.secret_notice {
+                (render_all_notice(notice))
+            }
+            @if !state.has_token {
+                p class="twig-body-sm twig-ink-secondary" {
+                    "Save a GitHub token in step 1 first."
                 }
-                @if !state.has_token {
-                    p class="twig-body-sm twig-ink-secondary" {
-                        "Save a GitHub token in step 1 first."
-                    }
-                } @else if state.mirrors_on == 0 {
-                    p class="twig-empty-body" { "No mirror is on, so there is no mirror to set a secret on." }
-                } @else {
-                    form
-                        class="twig-form"
-                        hx-post="/manage/github/secrets"
-                        hx-target="#github-all-secrets"
-                        hx-swap="outerHTML"
-                        hx-confirm=(format!("Set this secret on the {} mirrors that are on?", state.mirrors_on))
-                    {
+            } @else {
+                (split(
+                    maud::html! {
                         div class="twig-field" {
-                            label class="twig-label" for="all-secret-name" { "Name" }
-                            input
-                                class="twig-input"
-                                type="text"
-                                name="name"
-                                id="all-secret-name"
-                                required
-                                autocomplete="off"
-                                spellcheck="false"
-                                placeholder="DEPLOY_KEY";
+                            span class="twig-label" { "Mirrors" }
+                            p class="twig-body" {
+                                (on) " mirrors are on and will get the secret. " (off) " are off and will be skipped."
+                            }
                         }
-                        div class="twig-field" {
-                            label class="twig-label" for="all-secret-value" { "Value" }
-                            input
-                                class="twig-input"
-                                type="password"
-                                name="value"
-                                id="all-secret-value"
-                                required
-                                autocomplete="new-password"
-                                spellcheck="false";
+                    },
+                    maud::html! {
+                        @if on == 0 {
+                            p class="twig-empty-body" { "No mirror is on, so there is no mirror to set a secret on." }
+                        } @else {
+                            form
+                                class="twig-form"
+                                hx-post="/manage/github/secrets"
+                                hx-target="#github-bulk-secrets"
+                                hx-swap="outerHTML"
+                                hx-confirm=(format!("Set this secret on the {on} mirrors that are on?"))
+                            {
+                                div class="twig-field" {
+                                    label class="twig-label" for="all-secret-name" { "Name" }
+                                    input
+                                        class="twig-input"
+                                        type="text"
+                                        name="name"
+                                        id="all-secret-name"
+                                        required
+                                        autocomplete="off"
+                                        spellcheck="false"
+                                        placeholder="DEPLOY_KEY";
+                                }
+                                div class="twig-field" {
+                                    label class="twig-label" for="all-secret-value" { "Value" }
+                                    input
+                                        class="twig-input"
+                                        type="password"
+                                        name="value"
+                                        id="all-secret-value"
+                                        required
+                                        autocomplete="new-password"
+                                        spellcheck="false";
+                                }
+                                p class="twig-body-sm twig-ink-secondary" {
+                                    "A name that is already set on a mirror gets the new value there. Names use "
+                                    "letters, digits and underscores."
+                                }
+                                div class="twig-form-actions" {
+                                    button class="twig-btn twig-btn--primary" type="submit" { "Save on all mirrors" }
+                                }
+                            }
                         }
-                        p class="twig-body-sm twig-ink-secondary" {
-                            "A name that is already set on a mirror gets the new value there. Names use "
-                            "letters, digits and underscores."
-                        }
-                        div class="twig-form-actions" {
-                            button class="twig-btn twig-btn--primary" type="submit" { "Save on all mirrors" }
-                        }
-                    }
-                }
+                    },
+                ))
             }
         }
     }

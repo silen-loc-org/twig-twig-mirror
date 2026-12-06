@@ -531,6 +531,48 @@ body.twig-workspace-shell {
     }
 }
 
+/* A part of a page split into its current state and the actions on it: side by side
+   from the tablet width, one above the other on a phone. */
+.twig-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--twig-space-4);
+    min-inline-size: 0;
+}
+
+.twig-split-state,
+.twig-split-actions {
+    min-inline-size: 0;
+    padding: var(--twig-space-4);
+    border: 1px solid var(--twig-rule);
+    border-radius: var(--twig-radius-lg);
+}
+
+.twig-split-actions {
+    background-color: var(--twig-surface-1);
+}
+
+.twig-split-label {
+    margin: 0;
+    color: var(--twig-ink-tertiary);
+    font-size: var(--twig-t-eyebrow);
+    font-weight: 500;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+}
+
+@media (min-width: 48rem) {
+    .twig-split {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+.twig-progress {
+    inline-size: 100%;
+    block-size: 8px;
+    accent-color: var(--twig-ink-primary);
+}
+
 /* ---- 5. Type primitives -------------------------------------------------- */
 
 /* Utility page names (Namespaces, Settings, Docs, the auth titles) are
