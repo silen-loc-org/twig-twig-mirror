@@ -14,6 +14,7 @@ mod config;
 mod db;
 mod email;
 mod git;
+mod github_mirror;
 mod http;
 mod info;
 mod integration_tests;

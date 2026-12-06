@@ -97,7 +97,7 @@ fn render_more_rows(table: &str, offset: usize, page: &TablePage) -> maud::Marku
     }
 }
 
-async fn require_admin(
+pub(super) async fn require_admin(
     req: &HttpRequest,
     server: &config::Server,
     auth_state: &web::Data<TwigContext>,

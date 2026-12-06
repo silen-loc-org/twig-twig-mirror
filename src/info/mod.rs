@@ -89,6 +89,15 @@ const DOCS_PAGES: &[DocPage] = &[
         },
     },
     DocPage {
+        slug: "github-mirror",
+        page: Page {
+            title: "GitHub Mirror",
+            order: 35,
+            section: None,
+            content: include_str!("../../docs/github-mirror.md"),
+        },
+    },
+    DocPage {
         slug: "environment-variables",
         page: Page {
             title: "Environment Variables",

@@ -414,6 +414,31 @@ const MIGRATIONS: &[Migration] = &[
         name: "add_progress_to_issues",
         sql: "ALTER TABLE issues ADD COLUMN progress TEXT NOT NULL DEFAULT 'todo';",
     },
+    // The GitHub mirror token, as the admin entered it. It must be stored as typed,
+    // because each push needs it, so the table is hidden from the database viewer.
+    // A single row (id = 1) holds the one token for the whole server.
+    Migration {
+        name: "create_github_mirror_settings_table",
+        sql: r"CREATE TABLE IF NOT EXISTS github_mirror_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            token TEXT NOT NULL,
+            login TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );",
+    },
+    // The outcome of the last mirror attempt for each public repository.
+    Migration {
+        name: "create_github_mirror_repos_table",
+        sql: r"CREATE TABLE IF NOT EXISTS github_mirror_repos (
+            repo_id TEXT PRIMARY KEY,
+            namespace TEXT NOT NULL,
+            repo TEXT NOT NULL,
+            github_repo TEXT NOT NULL,
+            succeeded INTEGER NOT NULL,
+            error TEXT NOT NULL DEFAULT '',
+            mirrored_at TEXT NOT NULL
+        );",
+    },
 ];
 
 async fn prepare_migrations(conn: &crate::db::sqlite::Connection) -> Result<Vec<String>, String> {

@@ -62,6 +62,7 @@ configuration reference.
 | [Web UI](docs/ui.md) | Pages, account access, settings, and optional admin tools |
 | [Pull Requests](docs/pull-requests.md) | Requests, reviews, and merges, served through the GitHub-compatible API used by `gh` |
 | [CI](docs/ci.md) | Running `.twig/mise.toml`'s `ci` task on pushes |
+| [GitHub Mirror](docs/github-mirror.md) | Pushing public repositories to GitHub after each push |
 | [Environment Variables](docs/environment-variables.md) | Runtime configuration |
 
 These Markdown files are also embedded in the application and shown under

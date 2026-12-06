@@ -19,6 +19,7 @@ struct NamespacePageData {
 }
 
 mod data;
+mod github_mirror;
 mod hub;
 mod namespaces;
 mod repositories;
@@ -26,6 +27,10 @@ mod repositories;
 #[cfg(test)]
 use data::{DATA_PAGE_SIZE, render_data_page};
 pub use data::{data_page, data_rows};
+pub use github_mirror::{
+    github_mirror_page, mirror_all_github_repos, remove_github_mirror_token,
+    save_github_mirror_token,
+};
 pub(crate) use hub::{render_tree_hub, tree_page};
 pub use namespaces::{namespace_settings_page, namespaces_page};
 #[cfg(test)]

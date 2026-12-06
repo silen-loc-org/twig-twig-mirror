@@ -5,6 +5,7 @@ pub mod binaries;
 pub mod ci_runs;
 pub mod data;
 pub mod device_authorizations;
+pub mod github_mirror;
 pub mod invitations;
 pub mod invites;
 pub mod issues;

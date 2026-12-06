@@ -8,6 +8,25 @@ pub const DEFAULT_RESEND_FROM: &str = "onboarding@resend.dev";
 pub const DEFAULT_CI_PROGRAM: &str = "mise";
 pub const DEFAULT_CI_TIMEOUT_SECS: u64 = 30 * 60;
 
+/// Where the GitHub mirror sends its requests. The defaults are GitHub itself;
+/// tests point them at a local stand-in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubEndpoints {
+    /// REST API root, such as `https://api.github.com`.
+    pub api: String,
+    /// Git HTTP root, such as `https://github.com`. Pushes go to `{git}/{owner}/{name}.git`.
+    pub git: String,
+}
+
+impl Default for GithubEndpoints {
+    fn default() -> Self {
+        Self {
+            api: "https://api.github.com".to_string(),
+            git: "https://github.com".to_string(),
+        }
+    }
+}
+
 /// How CI runs execute. Off unless the operator sets `TWIG_CI`: a run executes
 /// code from the repository on this host.
 #[derive(Clone, Debug)]
@@ -86,6 +105,7 @@ pub struct Server {
     cache_control: HeaderValue,
     session_key: actix_web::cookie::Key,
     ci: CiSettings,
+    github: GithubEndpoints,
 }
 
 impl Server {
@@ -112,6 +132,7 @@ impl Server {
             cache_control: HeaderValue::from_static(DEFAULT_CACHE_CONTROL),
             session_key: actix_web::cookie::Key::generate(),
             ci: CiSettings::disabled(),
+            github: GithubEndpoints::default(),
         }
     }
 
@@ -127,6 +148,16 @@ impl Server {
 
     pub fn ci(&self) -> &CiSettings {
         &self.ci
+    }
+
+    #[cfg(test)]
+    pub fn with_github_endpoints(mut self, github: GithubEndpoints) -> Self {
+        self.github = github;
+        self
+    }
+
+    pub fn github(&self) -> &GithubEndpoints {
+        &self.github
     }
 
     pub fn with_test_user(mut self, test_user: Option<String>) -> Self {
