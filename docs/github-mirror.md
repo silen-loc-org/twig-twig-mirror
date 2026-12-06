@@ -71,7 +71,20 @@ the mirror, with the name and the date each was last set, and sets or deletes
 them. Each mirror has its own secrets, which are stored on GitHub under the
 chosen owner.
 
-## 4. Secrets on every mirror
+## 4. Owner of every mirror
+
+**Set owner on all mirrors** chooses one owner, the same choices as in step 3,
+for every public repository. Each repository's mirror is pushed to that owner
+now, in the background, and the next push uses it. This is how to move all
+mirrors to an organization at once.
+
+Mirrors that are off keep the owner for when they are turned on, and they are
+not mirrored until then. Mirrors already on the previous owner are not deleted,
+because deleting repositories on GitHub is not reversible. Remove them in step 3
+when they are no longer wanted. This overwrites the owner of every repository,
+including any you set in step 3.
+
+## 5. Secrets on every mirror
 
 **Save on all mirrors** sets one secret on the mirror of every public repository
 whose mirror is on. Each value is sealed to that mirror's own key. The result

@@ -26,7 +26,7 @@ pub struct SecretForm {
 #[derive(Deserialize)]
 pub struct OwnerForm {
     #[serde(default)]
-    owner: String,
+    pub owner: String,
 }
 
 /// The result of the last change to the mirror.
@@ -388,7 +388,7 @@ async fn secrets_response(
 
 /// The owners to offer: the token's account first, then the organizations. The current
 /// owner is kept in the list even when it is no longer offered.
-fn owner_options(choices: &OwnerChoices, current: &str) -> Vec<String> {
+pub(super) fn owner_options(choices: &OwnerChoices, current: &str) -> Vec<String> {
     let mut options = vec![choices.account.clone()];
     options.extend(
         choices
