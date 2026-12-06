@@ -14,9 +14,37 @@ const API_VERSION: &str = "2022-11-28";
 /// Longest error body kept in a message. GitHub's error bodies are short JSON.
 const MAX_ERROR_BODY: usize = 300;
 
+/// Sent when the mirror repository is not on GitHub yet. Twig creates it on the first mirror.
+pub const MIRROR_MISSING: &str = "The mirror repository is not on GitHub yet. It is created the first time its repository is mirrored.";
+
 #[derive(Deserialize)]
 struct AccountResponse {
     login: String,
+}
+
+#[derive(Deserialize)]
+struct SecretsResponse {
+    secrets: Vec<SecretResponse>,
+}
+
+#[derive(Deserialize)]
+struct SecretResponse {
+    name: String,
+    updated_at: String,
+}
+
+/// A secret's name and when it was last set. The value is never read back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretSummary {
+    pub name: String,
+    pub updated_at: String,
+}
+
+/// The key that secret values are sealed to.
+#[derive(Deserialize)]
+pub struct RepoPublicKey {
+    pub key_id: String,
+    pub key: String,
 }
 
 pub struct GitHubApi {
@@ -89,6 +117,112 @@ impl GitHubApi {
         }
     }
 
+    /// The names and last-set times of a repository's Actions secrets. GitHub never
+    /// returns a value.
+    pub async fn list_secrets(
+        &self,
+        token: &str,
+        owner: &str,
+        name: &str,
+    ) -> Result<Vec<SecretSummary>, String> {
+        let response = self
+            .request(
+                Method::GET,
+                &format!("repos/{owner}/{name}/actions/secrets?per_page=100"),
+                token,
+            )?
+            .send()
+            .await
+            .map_err(|error| format!("Could not reach GitHub: {error}"))?;
+        let response = expect_success(response).await?;
+        let listed: SecretsResponse = response
+            .json()
+            .await
+            .map_err(|error| format!("GitHub returned unreadable secrets: {error}"))?;
+        Ok(listed
+            .secrets
+            .into_iter()
+            .map(|secret| SecretSummary {
+                name: secret.name,
+                updated_at: secret.updated_at,
+            })
+            .collect())
+    }
+
+    /// The public key that secret values are sealed to, and the ID GitHub needs with them.
+    pub async fn public_key(
+        &self,
+        token: &str,
+        owner: &str,
+        name: &str,
+    ) -> Result<RepoPublicKey, String> {
+        let response = self
+            .request(
+                Method::GET,
+                &format!("repos/{owner}/{name}/actions/secrets/public-key"),
+                token,
+            )?
+            .send()
+            .await
+            .map_err(|error| format!("Could not reach GitHub: {error}"))?;
+        let response = expect_success(response).await?;
+        response
+            .json()
+            .await
+            .map_err(|error| format!("GitHub returned an unreadable public key: {error}"))
+    }
+
+    /// Creates or replaces a secret. `encrypted_value` must be sealed to the key that
+    /// `key_id` names.
+    pub async fn put_secret(
+        &self,
+        token: &str,
+        owner: &str,
+        name: &str,
+        secret: &str,
+        encrypted_value: &str,
+        key_id: &str,
+    ) -> Result<(), String> {
+        let response = self
+            .request(
+                Method::PUT,
+                &format!("repos/{owner}/{name}/actions/secrets/{secret}"),
+                token,
+            )?
+            .json(&serde_json::json!({
+                "encrypted_value": encrypted_value,
+                "key_id": key_id,
+            }))
+            .send()
+            .await
+            .map_err(|error| format!("Could not reach GitHub: {error}"))?;
+        expect_success(response).await.map(drop)
+    }
+
+    /// Deletes a secret. GitHub refuses a secret that does not exist.
+    pub async fn delete_secret(
+        &self,
+        token: &str,
+        owner: &str,
+        name: &str,
+        secret: &str,
+    ) -> Result<(), String> {
+        let response = self
+            .request(
+                Method::DELETE,
+                &format!("repos/{owner}/{name}/actions/secrets/{secret}"),
+                token,
+            )?
+            .send()
+            .await
+            .map_err(|error| format!("Could not reach GitHub: {error}"))?;
+        // Here a 404 means the secret is not there, not that the mirror is.
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err("No secret of that name is set on the mirror.".to_string());
+        }
+        expect_success(response).await.map(drop)
+    }
+
     fn request(&self, method: Method, path: &str, token: &str) -> Result<RequestBuilder, String> {
         let url = self
             .base
@@ -101,6 +235,18 @@ impl GitHubApi {
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", API_VERSION))
     }
+}
+
+/// Passes a successful response on. A missing repository gets a message that says the
+/// mirror is not there yet, and any other failure is described.
+async fn expect_success(response: Response) -> Result<Response, String> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    if response.status() == StatusCode::NOT_FOUND {
+        return Err(MIRROR_MISSING.to_string());
+    }
+    Err(describe(response).await)
 }
 
 /// A message naming the status and GitHub's explanation, for an unexpected response.

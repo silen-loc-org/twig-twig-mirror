@@ -31,6 +31,7 @@ pub(crate) fn render_tree_hub(
             @if data_enabled {
                 (link("data", "/manage/data", "Data"))
                 (link("github", "/manage/github", "GitHub"))
+                (link("mirrors", "/manage/github/mirrors", "Mirrors"))
             }
         }
     }
