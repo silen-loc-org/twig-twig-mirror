@@ -1,0 +1,52 @@
+name: release
+
+on:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: write
+
+# One release at a time per branch, so two pushes do not race on the version.
+concurrency:
+  group: ino-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ino:
+    # ino's release commits start with "chore: release". Skip them so the commit
+    # ino pushes does not start another run.
+    if: "!startsWith(github.event.head_commit.message, 'chore: release')"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out twig
+        uses: actions/checkout@v4
+        with:
+          # ino's autoincrement is the commit count, so it needs the full history.
+          fetch-depth: 0
+
+      - name: Install ino
+        uses: silen-loc-org/twig-ino-mirror/actions/install-ino@main
+        with:
+          version: latest   # optional, such as v1.2.2
+
+      - name: Check ino version
+        run: ino --version
+
+      - name: Set commit identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # The Dockerfile makes ino build and push an image, so it needs a registry login.
+      - name: Log in to the image registry
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Run ino
+        env:
+          # The Dockerfile has ino.deploy.* labels, so ino asks the Ino server to update the app.
+          INO_API_KEY: ${{ secrets.INO_API_KEY }}
+        run: ino
